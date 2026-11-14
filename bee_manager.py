@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bee_todo_manager.py - GUI to manage Bee AI suggested todos and Bee facts
+bee_manager.py - GUI to manage Bee AI suggested todos and Bee facts
 
 PURPOSE:
     Two tabs, both driven by the same `bee` CLI as the morning report tooling.
@@ -27,14 +27,14 @@ PURPOSE:
     Click a column heading to sort; click again to reverse.
 
 USAGE:
-    python3 bee_todo_manager.py [OPTIONS]
+    python3 bee_manager.py [OPTIONS]
 
 EXAMPLES:
-    python3 bee_todo_manager.py
-    python3 bee_todo_manager.py --verbose
-    python3 bee_todo_manager.py --debug
-    python3 bee_todo_manager.py --config custom_bee_todo_manager.yml
-    python3 bee_todo_manager.py --logfolder ~/logs
+    python3 bee_manager.py
+    python3 bee_manager.py --verbose
+    python3 bee_manager.py --debug
+    python3 bee_manager.py --config custom_bee_manager.yml
+    python3 bee_manager.py --logfolder ~/logs
 
 EXIT CODES:
     0 = Success
@@ -46,7 +46,7 @@ REQUIREMENTS:
     - credvault (secret todoist/api_token)
     - bee CLI (logged in; see `bee status`)
 
-VERSION: 1.3.0
+VERSION: 1.3.1
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-12)
     1.1.0 - Project column (dropdown of Todoist projects, default_project prefill),
@@ -58,6 +58,8 @@ REVISION HISTORY:
             unconfirm. Ctrl-click / Shift-click / Space to check rows on both tabs;
             sort arrows on column headings; window remembers the last tab.
             New yml keys facts_page_size, facts_include_unconfirmed (2026-11-14)
+    1.3.1 - Renamed from bee_todo_manager.py: config is now bee_manager.yml, logs are
+            bee_manager_YYMMDD.log, window state in ~/.config/bee_manager/ (2026-11-14)
 """
 import argparse
 import calendar

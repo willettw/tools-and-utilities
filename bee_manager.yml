@@ -11,4 +11,4 @@ facts_include_unconfirmed: true   # also load unconfirmed facts (a second paging
 logging:
   verbose: false
   debug: false
-  logfolder: "/usr/local/logs"   # log is written to <logfolder>/bee_todo_manager_YYMMDD.log
+  logfolder: "/usr/local/logs"   # log is written to <logfolder>/bee_manager_YYMMDD.log
