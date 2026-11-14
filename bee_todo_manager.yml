@@ -4,6 +4,10 @@ window_size: 1000x700
 font_size: 12   # table text size; also sets the checkbox size
 default_project: Inbox   # prefilled Project for each row (Todoist name, or "Parent / Child")
 
+# Facts tab
+facts_page_size: 100              # facts per `bee facts list` call (Bee rejects more than 100)
+facts_include_unconfirmed: true   # also load unconfirmed facts (a second paging pass)
+
 logging:
   verbose: false
   debug: false

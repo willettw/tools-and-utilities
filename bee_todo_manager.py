@@ -1,17 +1,30 @@
 #!/usr/bin/env python3
 """
-bee_todo_manager.py - GUI to view Bee AI suggested todos and their status
+bee_todo_manager.py - GUI to manage Bee AI suggested todos and Bee facts
 
 PURPOSE:
-    Uses the same `bee` CLI as the morning report tooling (`bee todos suggestions`)
-    to list Bee's suggested todos in a sortable table (ID, text, status, alarm,
-    created); selecting a row shows its details. Double-click the Due, Priority or
-    Project cell to set them (due via calendar popup; priority P1-P4 as in Todoist,
-    blank = P4; project from a dropdown of your Todoist projects, prefilled with
-    default_project). "New project..." in that dropdown, or the New Project button,
-    creates a Todoist project (optionally under a parent). Accept adds each checked
-    suggestion to Todoist in its project with that due date and priority, then accepts
-    it in Bee. Dismiss dismisses it in Bee.
+    Two tabs, both driven by the same `bee` CLI as the morning report tooling.
+
+    Suggested Todos: lists Bee's suggested todos (`bee todos suggestions`) in a
+    sortable table (ID, text, status, alarm, created); selecting a row shows its
+    details. Double-click the Due, Priority or Project cell to set them (due via
+    calendar popup; priority P1-P4 as in Todoist, blank = P4; project from a dropdown
+    of your Todoist projects, prefilled with default_project). "New project..." in
+    that dropdown, or the New Project button, creates a Todoist project (optionally
+    under a parent). Accept adds each checked suggestion to Todoist in its project
+    with that due date and priority, then accepts it in Bee. Dismiss dismisses it in Bee.
+
+    Facts: lists every Bee fact (confirmed and, if facts_include_unconfirmed,
+    unconfirmed) with sortable Text / Tags / Confirmed / Created / ID columns, a
+    search box, a tag filter and a Confirmed/Unconfirmed filter. Add..., Edit...
+    (or double-click a row) and Delete manage facts; Confirm / Unconfirm change the
+    confirmed flag of the checked facts. Facts load the first time the tab is opened.
+
+    Selecting rows (both tabs): click the checkbox, Ctrl-click a row to toggle it,
+    Shift-click to check a range, Space toggles the highlighted rows, and the
+    checkbox header checks/unchecks every visible row. Actions apply to the checked
+    rows that are visible (or to the highlighted rows if none are checked).
+    Click a column heading to sort; click again to reverse.
 
 USAGE:
     python3 bee_todo_manager.py [OPTIONS]
@@ -33,7 +46,7 @@ REQUIREMENTS:
     - credvault (secret todoist/api_token)
     - bee CLI (logged in; see `bee status`)
 
-VERSION: 1.2.0
+VERSION: 1.3.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-12)
     1.1.0 - Project column (dropdown of Todoist projects, default_project prefill),
@@ -41,6 +54,10 @@ REVISION HISTORY:
             (2026-10-26)
     1.2.0 - Hovering over a truncated table cell shows its full text in a tooltip
             (2026-11-09)
+    1.3.0 - Facts tab: list/search/filter Bee facts; add, edit, delete, confirm and
+            unconfirm. Ctrl-click / Shift-click / Space to check rows on both tabs;
+            sort arrows on column headings; window remembers the last tab.
+            New yml keys facts_page_size, facts_include_unconfirmed (2026-11-14)
 """
 import argparse
 import calendar
@@ -50,6 +67,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from tkinter import font as tkfont, messagebox, ttk
 
@@ -125,6 +143,72 @@ def run_suggestion_action(bee_binary, action, todo_id):
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
     if result.returncode != 0:
         return result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+    return None
+
+
+def run_bee(bee_binary, args, timeout=60):
+    """Run `bee <args> --json` and return the parsed JSON ({} if none).
+    Raises RuntimeError with bee's first error line on a non-zero exit."""
+    cmd = [bee_binary, *args, "--json"]
+    logit(f"Running: {' '.join(cmd)}")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        # bee prints the error, then its usage text; keep just the error
+        msg = (result.stderr.strip() or result.stdout.strip()).splitlines()
+        raise RuntimeError(msg[0] if msg else f"bee exited {result.returncode}")
+    try:
+        return json.loads(result.stdout) if result.stdout.strip() else {}
+    except ValueError:
+        return {}
+
+
+def fetch_facts(bee_binary, page_size=100, include_unconfirmed=True, on_page=None):
+    """All Bee facts as {id: fact}, following next_cursor. `bee facts list` returns only
+    confirmed facts; --unconfirmed returns only unconfirmed ones, so that is a second pass,
+    run in parallel with the first. on_page(count) is called after each page."""
+    facts, lock = {}, threading.Lock()
+
+    def pages(flags):
+        cursor = None
+        while True:
+            args = ["facts", "list", "--limit", str(page_size), *flags] + (["--cursor", cursor] if cursor else [])
+            data = run_bee(bee_binary, args, timeout=120)
+            if not isinstance(data, dict) or "facts" not in data:
+                raise RuntimeError(f"unexpected reply from bee facts list: {str(data)[:200]}")
+            with lock:
+                for f in data["facts"]:
+                    facts[f["id"]] = f
+                count = len(facts)
+            if on_page:
+                on_page(count)
+            cursor = data.get("next_cursor")
+            if not cursor or not data["facts"]:
+                return
+
+    passes = [[], ["--unconfirmed"]] if include_unconfirmed else [[]]
+    with ThreadPoolExecutor(max_workers=len(passes)) as pool:
+        for future in [pool.submit(pages, flags) for flags in passes]:
+            future.result()   # re-raises a failed pass
+    return facts
+
+
+def fact_action(bee_binary, action, fact_id=None, text=None):
+    """Run one bee facts command; returns bee's JSON reply (the bee CLI rejects the
+    `--opt=value` form, but takes text starting with '-' as a separate argument)."""
+    args = {"create": lambda: ["facts", "create", "--text", text],
+            "update": lambda: ["facts", "update", str(fact_id), "--text", text],
+            "confirm": lambda: ["facts", "confirm", str(fact_id)],
+            "unconfirm": lambda: ["facts", "update", str(fact_id), "--confirmed", "false"],
+            "delete": lambda: ["facts", "delete", str(fact_id)]}[action]()
+    return run_bee(bee_binary, args)
+
+
+def fact_from_reply(data):
+    """The fact dict in a create/update reply ({...} or {"fact": {...}}), or None."""
+    if isinstance(data, dict):
+        f = data.get("fact", data)
+        if isinstance(f, dict) and "id" in f:
+            return f
     return None
 
 
@@ -291,6 +375,41 @@ class NewProjectDialog(tk.Toplevel):
         self.destroy()
 
 
+class FactDialog(tk.Toplevel):
+    """Modal multi-line editor for a fact's text; calls on_ok(text) on Save (Ctrl+Enter)."""
+
+    def __init__(self, parent, title, text, on_ok, font_size=12):
+        super().__init__(parent)
+        self.title(title)
+        self.on_ok = on_ok
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Fact text:").pack(anchor="w")
+        self.text = tk.Text(body, width=70, height=6, wrap="word", font=("TkDefaultFont", font_size))
+        self.text.pack(fill="both", expand=True, pady=(2, 8))
+        self.text.insert("1.0", text or "")
+        foot = ttk.Frame(body)
+        foot.pack(fill="x")
+        ttk.Label(foot, text="Ctrl+Enter to save", foreground="gray").pack(side="left")
+        ttk.Button(foot, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(foot, text="Save", command=self.ok).pack(side="right", padx=(0, 4))
+        self.bind("<Control-Return>", lambda _e: self.ok() or "break")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.transient(parent)
+        self.wait_visibility()
+        self.grab_set()
+        self.text.focus_set()
+        self.text.mark_set("insert", "end-1c")
+
+    def ok(self):
+        text = " ".join(self.text.get("1.0", "end").split())
+        if not text:
+            messagebox.showerror("Fact", "Enter the fact text.", parent=self)
+            return
+        self.on_ok(text)
+        self.destroy()
+
+
 class CellTooltip:
     """Shows a cell's full text in a popup when the mouse rests on a Treeview cell
     whose text is wider than its column (i.e. displayed truncated)."""
@@ -343,51 +462,43 @@ class CellTooltip:
             self.tip = None
 
 
-class TodoApp(tk.Tk):
-    COLUMNS = (("check", "\u2611", 40), ("text", "Suggested Todo", 520), ("status", "Status", 80),
-               ("due", "Due", 110), ("priority", "Priority", 70), ("project", "Project", 160),
-               ("alarm", "Alarm", 80), ("created", "Created", 80))
-    COLUMN_CHARS = {"project": 22}   # fixed-column widths in characters (default 12)
+CHECKED, UNCHECKED = "☑", "☐"
+SHIFT_MASK, CONTROL_MASK = 0x0001, 0x0004
 
-    def __init__(self, cfg):
-        super().__init__()
-        self.cfg = cfg
-        state = load_state()
-        self.edits = {}  # todo id -> {"due": str, "priority": str, "project": (id, label)}
-        self.projects = []  # [(id, label, depth)] from Todoist
-        self.default_project = cfg.get("default_project", "Inbox")
+
+class CheckTable(ttk.Frame):
+    """A notebook tab: toolbar, sortable Treeview whose first column is a checkbox,
+    details pane, progress bar and status line. Subclasses set COLUMNS (first is
+    "check"; "text" stretches) and implement rows(), show_details(), edit_cell().
+
+    Checking rows: click the box; Ctrl-click toggles a row; Shift-click checks the
+    range from the last clicked row; Space toggles the highlighted rows; the box
+    header checks/unchecks all visible rows."""
+    COLUMNS = ()
+    COLUMN_CHARS = {}   # fixed-column widths in characters (default 12)
+    NOUN = "rows"
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app, self.cfg = app, app.cfg
+        self.bee_binary = app.bee_binary
+        self.items = {}       # id -> record from bee
         self.checked = set()  # ids ticked in the checkbox column
-        self.title("Bee Suggested Todos")
-        self.geometry(state.get("geometry") or cfg.get("window_size", "1000x700"))
-        self.bee_binary = cfg.get("bee_binary", "bee")
-        self.limit = int(cfg.get("limit", 200))
-        self.todos = []
+        self.anchor = None    # last plainly/ctrl-clicked row, start of a Shift-click range
         self.sort_col, self.sort_rev = "created", True
+        self.action_btns = []  # disabled while a bulk action runs
 
-        bar = ttk.Frame(self, padding=6)
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Refresh", command=self.refresh).pack(side="left")
-        self.action_btns = [
-            ttk.Button(bar, text="Accept", command=lambda: self.act("accept")),
-            ttk.Button(bar, text="Dismiss", command=lambda: self.act("dismiss")),
-        ]
-        self.action_btns[0].pack(side="left", padx=(12, 0))
-        self.action_btns[1].pack(side="left", padx=4)
-        ttk.Button(bar, text="New Project...", command=self.new_project).pack(side="left", padx=(12, 0))
-
+        self.toolbar = ttk.Frame(self, padding=6)
+        self.toolbar.pack(fill="x")
         frame = ttk.Frame(self)
         frame.pack(fill="both", expand=True)
-        size = int(cfg.get("font_size", 12))
-        style = ttk.Style(self)
-        style.configure("Treeview", font=("TkDefaultFont", size), rowheight=int(size * 2.1))
+        cell_font = tkfont.Font(font=("TkDefaultFont", app.font_size))
         self.tree = ttk.Treeview(frame, columns=[c[0] for c in self.COLUMNS], show="headings")
         for key, label, width in self.COLUMNS:
-            fixed = key not in ("check", "text")
             self.tree.heading(key, text=label, anchor="w" if key == "text" else "center",
-                              command=self.toggle_all if key == "check"
-                              else lambda k=key: self.sort_by(k))
-            if fixed:
-                width = self.COLUMN_CHARS.get(key, 12) * tkfont.Font(font=("TkDefaultFont", size)).measure("0")
+                              command=self.toggle_all if key == "check" else lambda k=key: self.sort_by(k))
+            if key not in ("check", "text"):
+                width = self.COLUMN_CHARS.get(key, 12) * cell_font.measure("0")
             self.tree.column(key, width=width, minwidth=width if key != "text" else 200,
                              stretch=(key == "text"), anchor="w" if key == "text" else "center")
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
@@ -396,33 +507,226 @@ class TodoApp(tk.Tk):
         sb.pack(side="right", fill="y")
         self.tree.bind("<Configure>", self.fit_text_column)
         self.tree.bind("<<TreeviewSelect>>", self.show_details)
-        self.tree.bind("<Double-1>", self.edit_cell)
-        self.tree.bind("<Button-1>", self.click_check)
-        self.tooltip = CellTooltip(self.tree, tkfont.Font(font=("TkDefaultFont", size)))
+        self.tree.bind("<Double-1>", self._double_click)
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<space>", self.toggle_selected)
+        self.tooltip = CellTooltip(self.tree, cell_font)
 
         self.details = tk.Text(self, height=8, wrap="word", state="disabled")
         self.details.pack(fill="x")
-        self.status_var = tk.StringVar()
         self.progress = ttk.Progressbar(self, mode="determinate")
         self.progress.pack(fill="x")
+        self.status_var = tk.StringVar()
         ttk.Label(self, textvariable=self.status_var, anchor="w", padding=4).pack(fill="x")
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # --- subclass hooks -------------------------------------------------------
+    def rows(self):
+        """Visible rows: dicts with "id", a value per column, optional "_<col>" sort keys."""
+        return []
+
+    def show_details(self, _event=None):
+        pass
+
+    def edit_cell(self, event, row, key):
+        pass
+
+    def status_text(self):
+        shown, checked = len(self.tree.get_children()), len(self.targets(fallback=False))
+        return f"{shown} {self.NOUN}" + (f", {checked} checked" if checked else "")
+
+    # --- table ----------------------------------------------------------------
+    def populate(self):
+        col = self.sort_col
+
+        def sort_key(r):
+            v = r.get("_" + col, r.get(col))
+            return (v is None, "" if v is None else (v.lower() if isinstance(v, str) else v))
+        rows = sorted(self.rows(), key=sort_key, reverse=self.sort_rev)
+        selected = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            self.tree.insert("", "end", iid=str(r["id"]),
+                             values=[CHECKED if r["id"] in self.checked else UNCHECKED]
+                             + [r[c[0]] for c in self.COLUMNS[1:]])
+        for key, label, _ in self.COLUMNS[1:]:
+            arrow = (" ▼" if self.sort_rev else " ▲") if key == col else ""
+            self.tree.heading(key, text=label + arrow)
+        keep = [s for s in selected if self.tree.exists(s)]
+        if keep:
+            self.tree.selection_set(keep)
+            self.tree.see(keep[0])
+        self.update_status()
+
+    def update_status(self):
+        self.status_var.set(self.status_text())
+
+    def sort_by(self, col):
+        self.sort_rev = not self.sort_rev if col == self.sort_col else False
+        self.sort_col = col
+        self.populate()
+
+    def fit_text_column(self, event):
+        # Treeview only grows stretch columns, never shrinks them, so size it explicitly.
+        others = sum(self.tree.column(c[0], "width") for c in self.COLUMNS if c[0] != "text")
+        self.tree.column("text", width=max(200, event.width - others - 2))
+
+    # --- checking rows ----------------------------------------------------------
+    def set_checked(self, rows, on):
+        for row in rows:
+            (self.checked.add if on else self.checked.discard)(int(row))
+            self.tree.set(row, "check", CHECKED if on else UNCHECKED)
+        self.update_status()
+
+    def on_click(self, event):
+        self.tooltip.hide()
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return None
+        if self.tree.identify_column(event.x) == "#1":
+            self.set_checked([row], int(row) not in self.checked)
+            self.anchor = row
+            return "break"   # don't move the highlight when ticking a box
+        if event.state & SHIFT_MASK and self.anchor and self.tree.exists(self.anchor):
+            kids = self.tree.get_children()
+            a, b = sorted((kids.index(self.anchor), kids.index(row)))
+            self.set_checked(kids[a:b + 1], True)
+        elif event.state & CONTROL_MASK:
+            self.set_checked([row], int(row) not in self.checked)
+            self.anchor = row
+        else:
+            self.anchor = row
+        return None   # let Treeview update the highlight too
+
+    def toggle_selected(self, _event=None):
+        self.tooltip.hide()
+        rows = self.tree.selection()
+        if rows:
+            self.set_checked(rows, not all(int(r) in self.checked for r in rows))
+        return "break"
+
+    def toggle_all(self):
+        visible = self.tree.get_children()
+        self.set_checked(visible, not all(int(r) in self.checked for r in visible))
+
+    def targets(self, fallback=True):
+        """Checked ids among the visible rows; if none are checked (and fallback),
+        the highlighted rows."""
+        ids = [int(r) for r in self.tree.get_children() if int(r) in self.checked]
+        if not ids and fallback:
+            ids = [int(r) for r in self.tree.selection()]
+        return ids
+
+    def _double_click(self, event):
+        self.tooltip.hide()
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        row = self.tree.identify_row(event.y)
+        key = self.COLUMNS[int(self.tree.identify_column(event.x)[1:]) - 1][0]
+        if row and key != "check":
+            self.edit_cell(event, row, key)
+
+    # --- background work -----------------------------------------------------
+    def run_bulk(self, verb, ids, worker, done):
+        """Run worker(id) -> error string or None for each id on a thread, with progress;
+        then on the UI thread show any errors and call done(ok_ids)."""
+        self.progress.configure(maximum=len(ids), value=0)
+        for b in self.action_btns:
+            b.state(["disabled"])
+        self.status_var.set(f"{verb}: 0 of {len(ids)}")
+
+        def work():
+            ok, errors = [], []
+            for n, item_id in enumerate(ids, 1):
+                try:
+                    err = worker(item_id)
+                except Exception as exc:
+                    err = str(exc)
+                if err:
+                    logit(f"{verb} {item_id} failed: {err}", "ERROR")
+                    errors.append(f"{item_id}: {err}")
+                else:
+                    logit(f"{verb} {item_id} ok")
+                    ok.append(item_id)
+                self.after(0, self._progress, verb, n, len(ids))
+            self.after(0, self._bulk_done, ok, errors, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _progress(self, verb, n, total):
+        self.progress.configure(value=n)
+        self.status_var.set(f"{verb}: {n} of {total}")
+
+    def _bulk_done(self, ok, errors, done):
+        for b in self.action_btns:
+            b.state(["!disabled"])
+        self.progress.configure(value=0)
+        if errors:
+            more = f"\n...and {len(errors) - 5} more (see log)" if len(errors) > 5 else ""
+            messagebox.showerror("Bee CLI error", "\n".join(errors[:5]) + more)
+        done(ok)
+
+    def background(self, desc, func, done):
+        """Run func() on a thread; done(result) on the UI thread, or an error box."""
+        self.status_var.set(f"{desc}...")
+
+        def work():
+            try:
+                result = func()
+                self.after(0, done, result)
+            except Exception as exc:
+                logit(f"{desc} failed: {exc}", "ERROR")
+                self.after(0, lambda: (messagebox.showerror("Bee CLI error", f"{desc} failed: {exc}"),
+                                       self.update_status()))
+        threading.Thread(target=work, daemon=True).start()
+
+
+class TodosTab(CheckTable):
+    COLUMNS = (("check", CHECKED, 40), ("text", "Suggested Todo", 520), ("status", "Status", 80),
+               ("due", "Due", 110), ("priority", "Priority", 70), ("project", "Project", 160),
+               ("alarm", "Alarm", 80), ("created", "Created", 80))
+    COLUMN_CHARS = {"project": 22}
+    NOUN = "suggested todos"
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self.edits = {}  # todo id -> {"due": str, "priority": str, "project": (id, label)}
+        self.projects = []  # [(id, label, depth)] from Todoist
+        self.default_project = self.cfg.get("default_project", "Inbox")
+        self.limit = int(self.cfg.get("limit", 200))
+
+        ttk.Button(self.toolbar, text="Refresh", command=self.refresh).pack(side="left")
+        self.action_btns = [
+            ttk.Button(self.toolbar, text="Accept", command=lambda: self.act("accept")),
+            ttk.Button(self.toolbar, text="Dismiss", command=lambda: self.act("dismiss")),
+        ]
+        self.action_btns[0].pack(side="left", padx=(12, 0))
+        self.action_btns[1].pack(side="left", padx=4)
+        ttk.Button(self.toolbar, text="New Project...", command=self.new_project).pack(side="left", padx=(12, 0))
         self.refresh()
         self.load_projects()
-
-    def on_close(self):
-        state = {"geometry": self.geometry()}
-        try:
-            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            with open(STATE_FILE, "w") as fh:
-                json.dump(state, fh)
-        except OSError as exc:
-            logit(f"Could not save window state: {exc}", "WARN")
-        self.destroy()
 
     def refresh(self):
         self.status_var.set("Loading suggestions...")
         threading.Thread(target=self._load, daemon=True).start()
+
+    def _load(self):
+        try:
+            todos = fetch_suggestions(self.bee_binary, self.limit)
+            self.after(0, self._loaded, todos)
+        except Exception as exc:
+            logit(f"Fetch failed: {exc}", "ERROR")
+            self.after(0, self._failed, exc)
+
+    def _loaded(self, todos):
+        self.items = {t["id"]: t for t in todos}
+        self.checked &= set(self.items)
+        logit(f"Fetched {len(todos)} suggestions")
+        self.populate()
+
+    def _failed(self, exc):
+        self.status_var.set("Load failed")
+        messagebox.showerror("Bee CLI error", str(exc))
 
     def load_projects(self, then=None):
         """Fetch Todoist projects in the background; then(projects) runs afterwards."""
@@ -438,7 +742,7 @@ class TodoApp(tk.Tk):
 
     def _projects_loaded(self, projects, then):
         self.projects = projects
-        if self.todos:
+        if self.items:
             self.populate()
         if then:
             then(projects)
@@ -467,7 +771,7 @@ class TodoApp(tk.Tk):
                     logit(f"Create project {name} failed: {exc}", "ERROR")
                     self.after(0, lambda: messagebox.showerror("Todoist", f"Could not create project: {exc}"))
             threading.Thread(target=work, daemon=True).start()
-        NewProjectDialog(self, self.projects, created)
+        NewProjectDialog(self.winfo_toplevel(), self.projects, created)
 
     def _project_created(self, project_id, row):
         label = next((lbl for pid, lbl, _ in self.projects if pid == project_id), None)
@@ -479,16 +783,8 @@ class TodoApp(tk.Tk):
         self.edits.setdefault(int(row), {})["project"] = project
         self.tree.set(row, "project", project[1])
 
-    def _load(self):
-        try:
-            todos = fetch_suggestions(self.bee_binary, self.limit)
-            self.after(0, self._loaded, todos)
-        except Exception as exc:
-            logit(f"Fetch failed: {exc}", "ERROR")
-            self.after(0, self._failed, exc)
-
     def act(self, action):
-        ids = sorted(self.checked & set(self.todos))
+        ids = self.targets()
         if not ids:
             return
         if action == "accept":
@@ -501,105 +797,39 @@ class TodoApp(tk.Tk):
         label = "Add to Todoist and accept" if action == "accept" else "Dismiss"
         if not messagebox.askyesno(action.title(), f"{label} {len(ids)} suggestion(s)?"):
             return
-        self.progress.configure(maximum=len(ids), value=0)
-        for b in self.action_btns:
-            b.state(["disabled"])
-        self.status_var.set(f"{action.title()}: 0 of {len(ids)}")
-        threading.Thread(target=self._act, args=(action, ids), daemon=True).start()
+        self.run_bulk(action.title(), ids, lambda i: self._do(action, i), lambda _ok: self.refresh())
 
-    def _act(self, action, ids):
-        errors = []
-        for n, todo_id in enumerate(ids, 1):
+    def _do(self, action, todo_id):
+        """Worker for one suggestion (runs on the bulk thread); returns an error or None."""
+        if action == "accept":
+            t, e = self.items[todo_id], self.edits.get(todo_id, {})
             try:
-                err = None
-                if action == "accept":
-                    t, e = self.todos[todo_id], self.edits.get(todo_id, {})
-                    try:
-                        project_id, project_label = self.row_project(todo_id)
-                        add_to_todoist(self.cfg, t.get("text") or "", t.get("details"),
-                                       parse_due(e.get("due", "")), e.get("priority", ""), project_id)
-                        logit(f"Todoist task added for {todo_id} in {project_label}")
-                    except Exception as exc:
-                        err = f"Todoist: {exc}"
-                if not err:
-                    err = run_suggestion_action(self.bee_binary, action, todo_id)
+                project_id, project_label = self.row_project(todo_id)
+                add_to_todoist(self.cfg, t.get("text") or "", t.get("details"),
+                               parse_due(e.get("due", "")), e.get("priority", ""), project_id)
+                logit(f"Todoist task added for {todo_id} in {project_label}")
             except Exception as exc:
-                err = str(exc)
-            if err:
-                logit(f"{action} {todo_id} failed: {err}", "ERROR")
-                errors.append(f"{todo_id}: {err}")
-            else:
-                logit(f"{action} {todo_id} ok")
-            self.after(0, self._progress, action, n, len(ids))
-        self.after(0, self._acted, errors)
+                return f"Todoist: {exc}"
+        return run_suggestion_action(self.bee_binary, action, todo_id)
 
-    def _progress(self, action, n, total):
-        self.progress.configure(value=n)
-        self.status_var.set(f"{action.title()}: {n} of {total}")
-
-    def _acted(self, errors):
-        for b in self.action_btns:
-            b.state(["!disabled"])
-        self.progress.configure(value=0)
-        if errors:
-            messagebox.showerror("Bee CLI error", "\n".join(errors[:5]))
-        self.refresh()
-
-    def _loaded(self, todos):
-        self.todos = {t["id"]: t for t in todos}
-        self.checked &= set(self.todos)
-        logit(f"Fetched {len(todos)} suggestions")
-        self.populate()
-
-    def _failed(self, exc):
-        self.status_var.set("Load failed")
-        messagebox.showerror("Bee CLI error", str(exc))
-
-    def populate(self):
-        rows = [{"id": t["id"], "check": "\u2611" if t["id"] in self.checked else "\u2610",
-                 "text": (t.get("text") or "").strip(),
-                 "status": "Pending", "alarm": fmt_date(t.get("alarm_at")),
-                 "due": self.edits.get(t["id"], {}).get("due", ""),
-                 "priority": self.edits.get(t["id"], {}).get("priority", ""),
-                 "project": self.row_project(t["id"])[1],
-                 "created": fmt_date(t.get("created_at"))} for t in self.todos.values()]
-        rows.sort(key=lambda r: (r[self.sort_col] is None, r[self.sort_col]), reverse=self.sort_rev)
-        self.tree.delete(*self.tree.get_children())
-        for r in rows:
-            self.tree.insert("", "end", iid=str(r["id"]), values=[r[c[0]] for c in self.COLUMNS])
-        self.status_var.set(f"{len(rows)} suggested todos")
-
-    def fit_text_column(self, event):
-        # Treeview only grows stretch columns, never shrinks them, so size it explicitly.
-        others = sum(self.tree.column(c[0], "width") for c in self.COLUMNS if c[0] != "text")
-        self.tree.column("text", width=max(200, event.width - others - 2))
-
-    def click_check(self, event):
-        if (self.tree.identify_region(event.x, event.y) != "cell"
-                or self.tree.identify_column(event.x) != "#1"):
-            return
-        row = self.tree.identify_row(event.y)
-        todo_id = int(row)
-        self.checked.symmetric_difference_update({todo_id})
-        self.tree.set(row, "check", "\u2611" if todo_id in self.checked else "\u2610")
-        return "break"
-
-    def toggle_all(self):
-        self.checked = set() if self.checked >= set(self.todos) else set(self.todos)
-        self.populate()
+    def rows(self):
+        out = []
+        for t in self.items.values():
+            e = self.edits.get(t["id"], {})
+            out.append({"id": t["id"], "text": (t.get("text") or "").strip(), "status": "Pending",
+                        "alarm": fmt_date(t.get("alarm_at")), "_alarm": t.get("alarm_at") or 0,
+                        "due": e.get("due", ""), "priority": e.get("priority", ""),
+                        "project": self.row_project(t["id"])[1],
+                        "created": fmt_date(t.get("created_at")), "_created": t.get("created_at") or 0})
+        return out
 
     def _set_edit(self, row, key, value):
         self.edits.setdefault(int(row), {})[key] = value
         self.tree.set(row, key, value)
 
-    def edit_cell(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
-            return
-        row = self.tree.identify_row(event.y)
-        key = self.COLUMNS[int(self.tree.identify_column(event.x)[1:]) - 1][0]
+    def edit_cell(self, event, row, key):
         if key == "text":
-            self.checked.symmetric_difference_update({int(row)})
-            self.tree.set(row, "check", "\u2611" if int(row) in self.checked else "\u2610")
+            self.set_checked([row], int(row) not in self.checked)
         elif key == "priority":
             menu = tk.Menu(self, tearoff=0)
             for label, text in (("P1", "P1 - Urgent"), ("P2", "P2 - High"), ("P3", "P3 - Medium"),
@@ -622,25 +852,307 @@ class TodoApp(tk.Tk):
                 start = parse_due(self.tree.set(row, "due"))
             except ValueError:
                 start = None
-            DatePicker(self, start, lambda v: self._set_edit(row, "due", v))
+            DatePicker(self.winfo_toplevel(), start, lambda v: self._set_edit(row, "due", v))
 
-    def show_details(self, _event):
+    def show_details(self, _event=None):
         sel = self.tree.selection()
-        t = self.todos.get(int(sel[0])) if sel else None
+        t = self.items.get(int(sel[0])) if sel else None
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
         if t:
             self.details.insert("1.0", t.get("details") or "")
         self.details.configure(state="disabled")
 
-    def sort_by(self, col):
-        self.sort_rev = not self.sort_rev if col == self.sort_col else False
-        self.sort_col = col
+
+ALL_TAGS = "(all tags)"
+SHOW_CHOICES = ("All", "Confirmed", "Unconfirmed")
+
+
+class FactsTab(CheckTable):
+    COLUMNS = (("check", CHECKED, 40), ("text", "Fact", 520), ("tags", "Tags", 160),
+               ("confirmed", "Confirmed", 90), ("created", "Created", 80), ("id", "ID", 80))
+    COLUMN_CHARS = {"tags": 22, "confirmed": 10, "id": 10}
+    NOUN = "facts"
+
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self.page_size = max(1, min(100, int(self.cfg.get("facts_page_size", 100))))
+        self.include_unconfirmed = bool(self.cfg.get("facts_include_unconfirmed", True))
+        self.loaded = self.loading = False
+        self._filter_job = None
+
+        buttons = ttk.Frame(self.toolbar)
+        buttons.pack(fill="x")
+        self.refresh_btn = ttk.Button(buttons, text="Refresh", command=self.refresh)
+        self.refresh_btn.pack(side="left")
+        self.action_btns = []
+        for text, cmd, gap in (("Add...", self.add_fact, 12), ("Edit...", self.edit_fact, 4),
+                               ("Delete", self.delete_facts, 4), ("Confirm", lambda: self.set_confirmed(True), 12),
+                               ("Unconfirm", lambda: self.set_confirmed(False), 4)):
+            b = ttk.Button(buttons, text=text, command=cmd)
+            b.pack(side="left", padx=(gap, 0))
+            self.action_btns.append(b)
+
+        filters = ttk.Frame(self.toolbar)
+        filters.pack(fill="x", pady=(6, 0))
+        ttk.Label(filters, text="Search:").pack(side="left")
+        self.search_var = tk.StringVar()
+        search = ttk.Entry(filters, textvariable=self.search_var, width=40)
+        search.pack(side="left", padx=(4, 0))
+        search.bind("<Escape>", lambda _e: self.search_var.set(""))
+        self.search_var.trace_add("write", lambda *_: self._schedule_filter())
+        ttk.Label(filters, text="Tag:").pack(side="left", padx=(12, 0))
+        self.tag_var = tk.StringVar(value=ALL_TAGS)
+        self.tag_box = ttk.Combobox(filters, textvariable=self.tag_var, values=[ALL_TAGS], state="readonly", width=20)
+        self.tag_box.pack(side="left", padx=(4, 0))
+        self.tag_box.bind("<<ComboboxSelected>>", lambda _e: self.populate())
+        ttk.Label(filters, text="Show:").pack(side="left", padx=(12, 0))
+        self.show_var = tk.StringVar(value="All")
+        show = ttk.Combobox(filters, textvariable=self.show_var, values=SHOW_CHOICES, state="readonly", width=12)
+        show.pack(side="left", padx=(4, 0))
+        show.bind("<<ComboboxSelected>>", lambda _e: self.populate())
+
+        self.tree.bind("<Delete>", lambda _e: self.delete_facts())
+        self.status_var.set("Facts load when this tab is opened")
+
+    # --- loading -------------------------------------------------------------
+    def ensure_loaded(self):
+        if not self.loaded and not self.loading:
+            self.refresh()
+
+    def refresh(self):
+        if self.loading:
+            return
+        self.loading = True
+        self.refresh_btn.state(["disabled"])
+        for b in self.action_btns:
+            b.state(["disabled"])
+        self.status_var.set("Loading facts...")
+
+        def work():
+            try:
+                facts = fetch_facts(self.bee_binary, self.page_size, self.include_unconfirmed,
+                                    on_page=lambda n: self.after(0, self.status_var.set, f"Loading facts... {n}"))
+                self.after(0, self._loaded, facts, None)
+            except Exception as exc:
+                logit(f"Fact fetch failed: {exc}", "ERROR")
+                self.after(0, self._loaded, None, exc)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _loaded(self, facts, exc):
+        self.loading = False
+        self.refresh_btn.state(["!disabled"])
+        for b in self.action_btns:
+            b.state(["!disabled"])
+        if exc:
+            self.status_var.set("Load failed")
+            messagebox.showerror("Bee CLI error", f"Could not load facts: {exc}")
+            return
+        self.loaded = True
+        self.items = facts
+        self.checked &= set(facts)
+        logit(f"Fetched {len(facts)} facts")
+        self.refresh_tags()
         self.populate()
+
+    def refresh_tags(self):
+        tags = sorted({t for f in self.items.values() for t in f.get("tags") or [] if t}, key=str.lower)
+        self.tag_box.configure(values=[ALL_TAGS] + tags)
+        if self.tag_var.get() not in tags:
+            self.tag_var.set(ALL_TAGS)
+
+    # --- table ----------------------------------------------------------------
+    def _schedule_filter(self):
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+        self._filter_job = self.after(250, self._apply_filter)
+
+    def _apply_filter(self):
+        self._filter_job = None
+        self.populate()
+
+    def rows(self):
+        show, tag = self.show_var.get(), self.tag_var.get()
+        query = self.search_var.get().strip().lower()
+        out = []
+        for f in self.items.values():
+            confirmed = bool(f.get("confirmed"))
+            tags = [t for t in f.get("tags") or [] if t]
+            if (show == "Confirmed" and not confirmed) or (show == "Unconfirmed" and confirmed):
+                continue
+            if tag != ALL_TAGS and tag not in tags:
+                continue
+            text, tag_text = (f.get("text") or "").strip(), ", ".join(tags)
+            if query and query not in text.lower() and query not in tag_text.lower():
+                continue
+            out.append({"id": f["id"], "text": text, "tags": tag_text, "confirmed": "Yes" if confirmed else "No",
+                        "created": fmt_date(f.get("created_at")), "_created": f.get("created_at") or 0})
+        return out
+
+    def status_text(self):
+        shown, total = len(self.tree.get_children()), len(self.items)
+        unconfirmed = sum(1 for f in self.items.values() if not f.get("confirmed"))
+        checked = len(self.targets(fallback=False))
+        hidden = len(self.checked) - checked
+        return (f"{shown} of {total} facts shown ({unconfirmed} unconfirmed)"
+                + (f", {checked} checked" if checked else "")
+                + (f" (+{hidden} checked but hidden by filter)" if hidden else ""))
+
+    def show_details(self, _event=None):
+        sel = self.tree.selection()
+        f = self.items.get(int(sel[0])) if sel else None
+        self.details.configure(state="normal")
+        self.details.delete("1.0", "end")
+        if f:
+            self.details.insert("1.0", f"{f.get('text') or ''}\n\nTags: {', '.join(f.get('tags') or []) or '-'}"
+                                       f"    Confirmed: {'yes' if f.get('confirmed') else 'no'}"
+                                       f"    Created: {fmt_date(f.get('created_at'))}    ID: {f['id']}")
+        self.details.configure(state="disabled")
+
+    def edit_cell(self, event, row, key):
+        self.edit_fact(int(row))
+
+    def select_fact(self, fact_id):
+        row = str(fact_id)
+        if self.tree.exists(row):
+            self.tree.selection_set(row)
+            self.tree.see(row)
+
+    # --- actions ----------------------------------------------------------------
+    def add_fact(self):
+        if not self.loaded:
+            return
+
+        def save(text):
+            self.background("Adding fact", lambda: fact_action(self.bee_binary, "create", text=text),
+                            lambda reply: self._added(reply, text))
+        FactDialog(self.winfo_toplevel(), "Add fact", "", save, self.app.font_size)
+
+    def _added(self, reply, text):
+        fact = fact_from_reply(reply)
+        if not fact:   # unexpected reply shape: reload to pick it up
+            logit(f"Fact created ({text[:60]}); reply had no fact, reloading")
+            self.refresh()
+            return
+        fact.setdefault("text", text)
+        fact.setdefault("tags", [])
+        fact.setdefault("confirmed", True)
+        fact.setdefault("created_at", int(datetime.now().timestamp() * 1000))
+        self.items[fact["id"]] = fact
+        logit(f"Created fact {fact['id']}")
+        self.refresh_tags()
+        self.populate()
+        self.select_fact(fact["id"])
+
+    def edit_fact(self, fact_id=None):
+        if fact_id is None:
+            sel = self.tree.selection()
+            ids = [int(sel[0])] if len(sel) == 1 else self.targets(fallback=False)
+            if len(ids) != 1:
+                messagebox.showinfo("Edit fact", "Highlight or check exactly one fact to edit.")
+                return
+            fact_id = ids[0]
+        old = self.items[fact_id].get("text") or ""
+
+        def save(text):
+            if text == old:
+                return
+            self.background(f"Updating fact {fact_id}",
+                            lambda: fact_action(self.bee_binary, "update", fact_id, text=text),
+                            lambda reply: self._updated(fact_id, text, reply))
+        FactDialog(self.winfo_toplevel(), f"Edit fact {fact_id}", old, save, self.app.font_size)
+
+    def _updated(self, fact_id, text, reply):
+        fact = fact_from_reply(reply)
+        if fact_id in self.items:
+            self.items[fact_id].update(fact or {"text": text})
+        logit(f"Updated fact {fact_id}")
+        self.populate()
+        self.show_details()
+
+    def delete_facts(self):
+        ids = self.targets() if self.loaded else []
+        if not ids:
+            return
+        preview = "\n".join(f"- {(self.items[i].get('text') or '')[:80]}" for i in ids[:5])
+        more = f"\n...and {len(ids) - 5} more" if len(ids) > 5 else ""
+        if not messagebox.askyesno("Delete facts", f"Permanently delete {len(ids)} fact(s) from Bee?\n\n"
+                                                   f"{preview}{more}", icon="warning"):
+            return
+        self.run_bulk("Delete fact", ids, lambda i: fact_action(self.bee_binary, "delete", i) and None,
+                      self._deleted)
+
+    def _deleted(self, ok):
+        for i in ok:
+            self.items.pop(i, None)
+            self.checked.discard(i)
+        self.refresh_tags()
+        self.populate()
+        self.show_details()
+
+    def set_confirmed(self, value):
+        ids = [i for i in (self.targets() if self.loaded else []) if bool(self.items[i].get("confirmed")) != value]
+        if not ids:
+            self.status_var.set(f"Nothing to {'confirm' if value else 'unconfirm'} in the checked facts")
+            return
+        verb = "Confirm" if value else "Unconfirm"
+        if not messagebox.askyesno(f"{verb} facts", f"{verb} {len(ids)} fact(s)?"):
+            return
+        self.run_bulk(f"{verb} fact", ids,
+                      lambda i: fact_action(self.bee_binary, verb.lower(), i) and None,
+                      lambda ok: self._confirmed(ok, value))
+
+    def _confirmed(self, ok, value):
+        for i in ok:
+            if i in self.items:
+                self.items[i]["confirmed"] = value
+        self.populate()
+        self.show_details()
+
+
+class BeeManagerApp(tk.Tk):
+    TABS = ("todos", "facts")
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        state = load_state()
+        self.bee_binary = cfg.get("bee_binary", "bee")
+        self.font_size = int(cfg.get("font_size", 12))
+        self.title("Bee Todos & Facts")
+        self.geometry(state.get("geometry") or cfg.get("window_size", "1000x700"))
+        style = ttk.Style(self)
+        style.configure("Treeview", font=("TkDefaultFont", self.font_size), rowheight=int(self.font_size * 2.1))
+
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        self.todos_tab = TodosTab(self.notebook, self)
+        self.facts_tab = FactsTab(self.notebook, self)
+        self.notebook.add(self.todos_tab, text="Suggested Todos")
+        self.notebook.add(self.facts_tab, text="Facts")
+        self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
+        if state.get("tab") == "facts":
+            self.notebook.select(self.facts_tab)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def tab_changed(self, _event=None):
+        if self.notebook.select() == str(self.facts_tab):
+            self.facts_tab.ensure_loaded()
+
+    def on_close(self):
+        state = {"geometry": self.geometry(),
+                 "tab": "facts" if self.notebook.select() == str(self.facts_tab) else "todos"}
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            with open(STATE_FILE, "w") as fh:
+                json.dump(state, fh)
+        except OSError as exc:
+            logit(f"Could not save window state: {exc}", "WARN")
+        self.destroy()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="GUI to view Bee AI suggested todos")
+    parser = argparse.ArgumentParser(description="GUI to manage Bee AI suggested todos and facts")
     parser.add_argument("--config", help="Path to config yml")
     parser.add_argument("--logfolder", help=f"Folder for logs; file is {SCRIPT_NAME}_YYMMDD.log "
                                             f"(default: {DEFAULT_LOG_FOLDER})")
@@ -658,9 +1170,11 @@ def main():
 
     logit(f"Starting {SCRIPT}")
     logit(f"config={cfg_path} logfolder={_log_cfg['logfolder']} verbose={_log_cfg['verbose']} "
-          f"debug={_log_cfg['debug']}", "DEBUG") if (_log_cfg["verbose"] or _log_cfg["debug"]) else None
+          f"debug={_log_cfg['debug']} facts_page_size={cfg.get('facts_page_size', 100)} "
+          f"facts_include_unconfirmed={cfg.get('facts_include_unconfirmed', True)}",
+          "DEBUG") if (_log_cfg["verbose"] or _log_cfg["debug"]) else None
     try:
-        TodoApp(cfg).mainloop()
+        BeeManagerApp(cfg).mainloop()
     except Exception as exc:
         logit(f"Fatal: {exc}", "ERROR")
         sys.exit(2)
