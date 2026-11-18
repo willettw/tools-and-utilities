@@ -6,7 +6,7 @@ PURPOSE:
     Two tabs, both driven by the same `bee` CLI as the morning report tooling.
 
     Suggested Todos: lists Bee's suggested todos (`bee todos suggestions`) in a
-    sortable table (ID, text, status, alarm, created); selecting a row shows its
+    sortable table (text, due, priority, project, alarm, created); selecting a row shows its
     details. Double-click the Due, Priority or Project cell to set them (due via
     calendar popup; priority P1-P4 as in Todoist, blank = P4; project from a dropdown
     of your Todoist projects, prefilled with default_project). "New project..." in
@@ -18,7 +18,8 @@ PURPOSE:
     unconfirmed) with sortable Text / Tags / Confirmed / Created / ID columns, a
     search box, a tag filter and a Confirmed/Unconfirmed filter. Add..., Edit...
     (or double-click a row) and Delete manage facts; Confirm / Unconfirm change the
-    confirmed flag of the checked facts. Facts load the first time the tab is opened.
+    confirmed flag of the checked facts. The app opens on the Suggested Todos tab and
+    loads facts in the background at startup; each tab title shows its count.
 
     Selecting rows (both tabs): click the checkbox, Ctrl-click a row to toggle it,
     Shift-click to check a range, Space toggles the highlighted rows, and the
@@ -46,7 +47,7 @@ REQUIREMENTS:
     - credvault (secret todoist/api_token)
     - bee CLI (logged in; see `bee status`)
 
-VERSION: 1.3.1
+VERSION: 1.4.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-12)
     1.1.0 - Project column (dropdown of Todoist projects, default_project prefill),
@@ -60,6 +61,11 @@ REVISION HISTORY:
             New yml keys facts_page_size, facts_include_unconfirmed (2026-11-14)
     1.3.1 - Renamed from bee_todo_manager.py: config is now bee_manager.yml, logs are
             bee_manager_YYMMDD.log, window state in ~/.config/bee_manager/ (2026-11-14)
+    1.4.0 - Cleaner look: clam theme, row height from the real font metrics (rows no
+            longer clip on HiDPI), striped rows, bold headings, padded tabs/buttons,
+            labelled details pane, counts in tab titles. Always opens on Suggested
+            Todos; facts load in the background at startup. Dropped the Suggested
+            Todos Status column (always "Pending") (2026-11-18)
 """
 import argparse
 import calendar
@@ -464,6 +470,11 @@ class CellTooltip:
             self.tip = None
 
 
+# Colours
+BG, SURFACE, STRIPE = "#f4f5f7", "#ffffff", "#f3f6fa"
+TEXT, MUTED, BORDER = "#1f2328", "#6a737d", "#d0d7de"
+ACCENT, ACCENT_DARK, SELECT, HEADING = "#2f6fb3", "#245a93", "#cfe1f7", "#e8ebef"
+
 CHECKED, UNCHECKED = "☑", "☐"
 SHIFT_MASK, CONTROL_MASK = 0x0001, 0x0004
 
@@ -490,12 +501,13 @@ class CheckTable(ttk.Frame):
         self.sort_col, self.sort_rev = "created", True
         self.action_btns = []  # disabled while a bulk action runs
 
-        self.toolbar = ttk.Frame(self, padding=6)
+        self.toolbar = ttk.Frame(self, padding=(10, 10, 10, 8))
         self.toolbar.pack(fill="x")
-        frame = ttk.Frame(self)
-        frame.pack(fill="both", expand=True)
-        cell_font = tkfont.Font(font=("TkDefaultFont", app.font_size))
+        frame = ttk.Frame(self, style="Card.TFrame", padding=1)
+        frame.pack(fill="both", expand=True, padx=10)
+        cell_font = app.cell_font
         self.tree = ttk.Treeview(frame, columns=[c[0] for c in self.COLUMNS], show="headings")
+        self.tree.tag_configure("odd", background=STRIPE)
         for key, label, width in self.COLUMNS:
             self.tree.heading(key, text=label, anchor="w" if key == "text" else "center",
                               command=self.toggle_all if key == "check" else lambda k=key: self.sort_by(k))
@@ -514,12 +526,16 @@ class CheckTable(ttk.Frame):
         self.tree.bind("<space>", self.toggle_selected)
         self.tooltip = CellTooltip(self.tree, cell_font)
 
-        self.details = tk.Text(self, height=8, wrap="word", state="disabled")
-        self.details.pack(fill="x")
-        self.progress = ttk.Progressbar(self, mode="determinate")
-        self.progress.pack(fill="x")
+        ttk.Label(self, text="Details", style="Section.TLabel").pack(anchor="w", padx=12, pady=(10, 2))
+        self.details = tk.Text(self, height=6, wrap="word", state="disabled", font=cell_font,
+                               bg=SURFACE, fg=TEXT, relief="flat", padx=10, pady=8,
+                               highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER)
+        self.details.pack(fill="x", padx=10)
+        self.progress = ttk.Progressbar(self, mode="determinate", style="Thin.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", padx=10, pady=(8, 0))
         self.status_var = tk.StringVar()
-        ttk.Label(self, textvariable=self.status_var, anchor="w", padding=4).pack(fill="x")
+        ttk.Label(self, textvariable=self.status_var, anchor="w", style="Status.TLabel",
+                  padding=(12, 4, 12, 6)).pack(fill="x")
 
     # --- subclass hooks -------------------------------------------------------
     def rows(self):
@@ -546,8 +562,8 @@ class CheckTable(ttk.Frame):
         rows = sorted(self.rows(), key=sort_key, reverse=self.sort_rev)
         selected = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
-        for r in rows:
-            self.tree.insert("", "end", iid=str(r["id"]),
+        for n, r in enumerate(rows):
+            self.tree.insert("", "end", iid=str(r["id"]), tags=("odd",) if n % 2 else (),
                              values=[CHECKED if r["id"] in self.checked else UNCHECKED]
                              + [r[c[0]] for c in self.COLUMNS[1:]])
         for key, label, _ in self.COLUMNS[1:]:
@@ -561,6 +577,7 @@ class CheckTable(ttk.Frame):
 
     def update_status(self):
         self.status_var.set(self.status_text())
+        self.app.set_tab_title(self, len(self.items))
 
     def sort_by(self, col):
         self.sort_rev = not self.sort_rev if col == self.sort_col else False
@@ -684,8 +701,7 @@ class CheckTable(ttk.Frame):
 
 
 class TodosTab(CheckTable):
-    COLUMNS = (("check", CHECKED, 40), ("text", "Suggested Todo", 520), ("status", "Status", 80),
-               ("due", "Due", 110), ("priority", "Priority", 70), ("project", "Project", 160),
+    COLUMNS = (("check", CHECKED, 40), ("text", "Suggested Todo", 520), ("due", "Due", 110), ("priority", "Priority", 70), ("project", "Project", 160),
                ("alarm", "Alarm", 80), ("created", "Created", 80))
     COLUMN_CHARS = {"project": 22}
     NOUN = "suggested todos"
@@ -699,12 +715,12 @@ class TodosTab(CheckTable):
 
         ttk.Button(self.toolbar, text="Refresh", command=self.refresh).pack(side="left")
         self.action_btns = [
-            ttk.Button(self.toolbar, text="Accept", command=lambda: self.act("accept")),
+            ttk.Button(self.toolbar, text="Accept", style="Accent.TButton", command=lambda: self.act("accept")),
             ttk.Button(self.toolbar, text="Dismiss", command=lambda: self.act("dismiss")),
         ]
         self.action_btns[0].pack(side="left", padx=(12, 0))
-        self.action_btns[1].pack(side="left", padx=4)
-        ttk.Button(self.toolbar, text="New Project...", command=self.new_project).pack(side="left", padx=(12, 0))
+        self.action_btns[1].pack(side="left", padx=6)
+        ttk.Button(self.toolbar, text="New Project...", command=self.new_project).pack(side="right")
         self.refresh()
         self.load_projects()
 
@@ -818,7 +834,7 @@ class TodosTab(CheckTable):
         out = []
         for t in self.items.values():
             e = self.edits.get(t["id"], {})
-            out.append({"id": t["id"], "text": (t.get("text") or "").strip(), "status": "Pending",
+            out.append({"id": t["id"], "text": (t.get("text") or "").strip(),
                         "alarm": fmt_date(t.get("alarm_at")), "_alarm": t.get("alarm_at") or 0,
                         "due": e.get("due", ""), "priority": e.get("priority", ""),
                         "project": self.row_project(t["id"])[1],
@@ -892,11 +908,11 @@ class FactsTab(CheckTable):
                                ("Delete", self.delete_facts, 4), ("Confirm", lambda: self.set_confirmed(True), 12),
                                ("Unconfirm", lambda: self.set_confirmed(False), 4)):
             b = ttk.Button(buttons, text=text, command=cmd)
-            b.pack(side="left", padx=(gap, 0))
+            b.pack(side="left", padx=(gap * 3 // 2, 0))
             self.action_btns.append(b)
 
         filters = ttk.Frame(self.toolbar)
-        filters.pack(fill="x", pady=(6, 0))
+        filters.pack(fill="x", pady=(10, 0))
         ttk.Label(filters, text="Search:").pack(side="left")
         self.search_var = tk.StringVar()
         search = ttk.Entry(filters, textvariable=self.search_var, width=40)
@@ -915,7 +931,7 @@ class FactsTab(CheckTable):
         show.bind("<<ComboboxSelected>>", lambda _e: self.populate())
 
         self.tree.bind("<Delete>", lambda _e: self.delete_facts())
-        self.status_var.set("Facts load when this tab is opened")
+        self.status_var.set("Facts will load in the background")
 
     # --- loading -------------------------------------------------------------
     def ensure_loaded(self):
@@ -1123,27 +1139,78 @@ class BeeManagerApp(tk.Tk):
         self.font_size = int(cfg.get("font_size", 12))
         self.title("Bee Todos & Facts")
         self.geometry(state.get("geometry") or cfg.get("window_size", "1000x700"))
-        style = ttk.Style(self)
-        style.configure("Treeview", font=("TkDefaultFont", self.font_size), rowheight=int(self.font_size * 2.1))
+        self.apply_style()
 
+        self.tab_titles = {}
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True)
+        self.notebook.pack(fill="both", expand=True, pady=(6, 0))
         self.todos_tab = TodosTab(self.notebook, self)
         self.facts_tab = FactsTab(self.notebook, self)
-        self.notebook.add(self.todos_tab, text="Suggested Todos")
-        self.notebook.add(self.facts_tab, text="Facts")
+        for tab, title in ((self.todos_tab, "Suggested Todos"), (self.facts_tab, "Facts")):
+            self.tab_titles[str(tab)] = title
+            self.notebook.add(tab, text=title)
+        self.notebook.select(self.todos_tab)
         self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
-        if state.get("tab") == "facts":
-            self.notebook.select(self.facts_tab)
+        self.after(300, self.facts_tab.ensure_loaded)   # load facts in the background
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def apply_style(self):
+        """Clam-based light theme; fonts sized from font_size, row height from real font metrics."""
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            tkfont.nametofont(name).configure(size=self.font_size)
+        self.cell_font = tkfont.nametofont("TkDefaultFont")
+        bold = tkfont.Font(font=self.cell_font)
+        bold.configure(weight="bold")
+        self.bold_font = bold
+        self.configure(bg=BG)
+        self.option_add("*Menu.activeBackground", SELECT)
+        self.option_add("*Menu.activeForeground", TEXT)
+
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(".", background=BG, foreground=TEXT, bordercolor=BORDER, focuscolor=BG)
+        style.configure("Card.TFrame", background=BORDER)
+        style.configure("Section.TLabel", foreground=MUTED, font=bold)
+        style.configure("Status.TLabel", foreground=MUTED)
+        style.configure("TButton", padding=(12, 4), background="#ffffff", bordercolor=BORDER,
+                        lightcolor="#ffffff", darkcolor="#ffffff")
+        style.map("TButton", background=[("disabled", BG), ("pressed", HEADING), ("active", "#eef1f4")],
+                  lightcolor=[("active", "#eef1f4")], darkcolor=[("active", "#eef1f4")])
+        style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff", bordercolor=ACCENT_DARK,
+                        lightcolor=ACCENT, darkcolor=ACCENT, font=bold)
+        style.map("Accent.TButton", background=[("disabled", "#9db8d6"), ("pressed", ACCENT_DARK),
+                                                ("active", ACCENT_DARK)],
+                  lightcolor=[("active", ACCENT_DARK)], darkcolor=[("active", ACCENT_DARK)],
+                  foreground=[("disabled", "#eef3f9")])
+        style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(10, 4, 10, 0))
+        style.configure("TNotebook.Tab", padding=(18, 6), background=HEADING, bordercolor=BORDER,
+                        lightcolor=HEADING)
+        style.map("TNotebook.Tab", background=[("selected", BG)], lightcolor=[("selected", BG)],
+                  font=[("selected", bold)], foreground=[("!selected", MUTED)])
+        style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=TEXT,
+                        font=self.cell_font, borderwidth=0,
+                        rowheight=self.cell_font.metrics("linespace") + max(8, self.font_size // 2 * 2))
+        style.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", TEXT)])
+        style.configure("Treeview.Heading", font=bold, background=HEADING, foreground=TEXT,
+                        relief="flat", padding=(6, 6), bordercolor=BORDER, lightcolor=HEADING)
+        style.map("Treeview.Heading", background=[("active", "#dde2e7")])
+        style.configure("Thin.Horizontal.TProgressbar", thickness=4, background=ACCENT,
+                        troughcolor=BG, bordercolor=BG, lightcolor=ACCENT, darkcolor=ACCENT)
+        style.configure("TEntry", fieldbackground=SURFACE, padding=4)
+        style.configure("TCombobox", fieldbackground=SURFACE, padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", SURFACE)])
+
+    def set_tab_title(self, tab, count):
+        title = self.tab_titles.get(str(tab))
+        if title:
+            self.notebook.tab(tab, text=f"{title}  ({count})" if count else title)
 
     def tab_changed(self, _event=None):
         if self.notebook.select() == str(self.facts_tab):
             self.facts_tab.ensure_loaded()
 
     def on_close(self):
-        state = {"geometry": self.geometry(),
-                 "tab": "facts" if self.notebook.select() == str(self.facts_tab) else "todos"}
+        state = {"geometry": self.geometry()}
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
             with open(STATE_FILE, "w") as fh:
