@@ -67,8 +67,27 @@ meeting:
     my_name: Weston
     ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
 
+# Pre-meeting briefs (--brief). Cron runs it shortly before the meetings:
+#   30 9,11,13 * * 1-5 /usr/local/bin/meeting_notes.py --brief
+# Each meeting whose start is minutes_before from now (+/- window_minutes, on its every_weeks cycle) gets one
+# email: recap of last time, open action items (yours first), things worth raising, related Todoist tasks.
+# Set `brief: false` on a meeting to skip it.
+brief:
+  minutes_before: 30
+  window_minutes: 10
+  recent_notes: 3              # previous notes the brief is built from
+  summarizer: claude           # claude = Claude Code CLI writes the brief; none = pulled straight from the notes
+  claude_command: /home/wwillett/.local/bin/claude   # full path: cron has a minimal PATH
+  claude_model: null
+  claude_timeout_seconds: 300
+  todoist_projects: [IFH]      # open tasks from these projects are offered as context (work projects only:
+  todoist_token: vault:todoist/api_token   #  briefs go to the work mailbox)
+  to: null                     # null = email.to
+  subject: "Brief: {name} - {date} {time}"
+  state_file: ~/.config/meeting_notes/briefs_sent.json   # each brief is sent once; --force resends
+
 archive:
-  keep_recent: 5               # newest notes kept in each meeting folder; older ones go to <output_dir>/<YYYY>/
+  keep_recent: 5              # newest notes kept in each meeting folder; older ones go to <output_dir>/<YYYY>/
   exclude: ["*Template*"]      # never moved
 
 email:                         # SMTP settings and defaults, used only when a meeting emails its notes

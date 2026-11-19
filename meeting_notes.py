@@ -27,6 +27,15 @@ PURPOSE:
     comes from its file name, its "# ... - Weekday, Month D, YYYY" heading, or its year folder.
     --archive-only tidies the configured meetings' folders; --archive-dir tidies any folder.
 
+    Pre-meeting briefs (--brief): run from cron shortly before meetings; for each meeting that
+    starts brief.minutes_before (default 30) minutes from now (+/- brief.window_minutes, on its
+    every_weeks cycle) it emails a brief built from the meeting's last brief.recent_notes notes
+    and open Todoist tasks in brief.todoist_projects: a recap of last time, open action items
+    (yours first) and suggested follow-ups. With summarizer: claude the Claude Code CLI writes
+    it; otherwise (or if Claude fails) it is pulled straight from the notes. Each brief is sent
+    once (brief.state_file); --force resends. --brief --meeting NAME [--date D] sends that
+    meeting's brief now (next occurrence, or D); --dry-run prints it instead.
+
 USAGE:
     python3 meeting_notes.py [OPTIONS]
 
@@ -42,6 +51,8 @@ EXAMPLES:
     python3 meeting_notes.py --debug
     python3 meeting_notes.py --config custom_meeting_notes.yml
     python3 meeting_notes.py --archive-only --dry-run
+    python3 meeting_notes.py --brief                           # from cron: briefs for meetings starting in ~30 min
+    python3 meeting_notes.py --brief --meeting "Weekly Sr IT" --dry-run
     python3 meeting_notes.py --archive-dir "/home/wwillett/knowledgebase/Work/Meeting Notes/Neil Call"
 
 EXIT CODES:
@@ -52,9 +63,10 @@ EXIT CODES:
 REQUIREMENTS:
     - PyYAML
     - Bee conversations synced to bee.knowledgebase_dir (sync_bee_ai.py, or use --sync with the Bee CLI)
-    - Reachable SMTP relay (email block in the yml), only for meetings that send email
+    - Reachable SMTP relay (email block in the yml), for briefs and meetings that send email
+    - Claude Code CLI (briefs with summarizer: claude); credvault + Todoist token (briefs with todoist_projects)
 
-VERSION: 1.2.0
+VERSION: 1.3.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-22)
     1.1.0 - Multiple meetings, per-meeting output_dir, notes saved as markdown, email only on request (2026-10-22)
@@ -63,12 +75,17 @@ REVISION HISTORY:
             skips notes that already exist; archiving of all but the newest keep_recent notes into
             year folders (--archive-only, --archive-dir); logging standard: --logfile replaced by
             --logfolder, log is <logfolder>/<script>_YYMMDD.log (default /usr/local/logs) (2026-11-19)
+    1.3.0 - --brief: email a pre-meeting brief (recap, open action items, follow-ups, related
+            Todoist tasks) brief.minutes_before each meeting (2026-11-19)
 """
 
 import argparse
 import fnmatch
 import getpass
 import html
+import json
+import shutil
+import urllib.request
 import re
 import smtplib
 import socket
@@ -570,6 +587,238 @@ def save_notes(mcfg: Dict[str, Any], day: date, text: str, force: bool = False) 
     return path
 
 
+
+# --------------------------------------------------------------------------
+# Pre-meeting briefs
+# --------------------------------------------------------------------------
+def meeting_notes_before(mcfg: Dict[str, Any], day: date, count: int, exclude: List[str]) -> List[Dict[str, Any]]:
+    """The `count` most recent notes dated before `day` (top level and year folders)."""
+    folder = Path(str(mcfg["output_dir"])).expanduser()
+    if not folder.is_dir():
+        return []
+    files = list(folder.glob("*.md")) + [p for d in folder.iterdir()
+                                          if d.is_dir() and re.fullmatch(r"\d{4}", d.name) for p in d.glob("*.md")]
+    files = [p for p in files if not any(fnmatch.fnmatch(p.name, pat) for pat in exclude)]
+    dated = sorted(((note_date(p), p) for p in files if note_date(p) < day), reverse=True)[:count]
+    out = []
+    for d, p in dated:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        secs = sections(text)
+        out.append({"date": d, "path": p, "text": text,
+                    "takeaways": bullets(secs.get("Takeaways", "")),
+                    "actions": bullets(secs.get("Action items", "")),
+                    "topics": re.findall(r"^### \d+\. (.+?)(?: \(\d.*)?$", text, re.M)})
+    return out
+
+
+def todoist_tasks(bcfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Open tasks in the configured Todoist projects (empty list on any failure)."""
+    projects = [str(x).lower() for x in (bcfg.get("todoist_projects") or [])]
+    if not projects:
+        return []
+    try:
+        sys.path.append("/usr/local/bin")
+        from credvault import resolve_secrets
+        token = resolve_secrets({"t": bcfg.get("todoist_token", "vault:todoist/api_token")})["t"]
+        hdr = {"Authorization": f"Bearer {token}"}
+        api = "https://api.todoist.com/api/v1"
+
+        def get_all(path: str) -> List[Dict[str, Any]]:
+            items, cursor = [], None
+            while True:
+                url = f"{api}/{path}?limit=200" + (f"&cursor={cursor}" if cursor else "")
+                with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=30) as r:
+                    page = json.load(r)
+                items += page.get("results", [])
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    return items
+        pids = {p["id"]: p["name"] for p in get_all("projects") if p["name"].lower() in projects}
+        return [{"content": t["content"], "due": (t.get("due") or {}).get("date", ""), "project": pids[t["project_id"]]}
+                for t in get_all("tasks") if t["project_id"] in pids]
+    except Exception as ex:
+        logit(f"Todoist tasks not loaded for the brief ({ex})", "WARN")
+        return []
+
+
+def claude_brief(mcfg: Dict[str, Any], day: date, notes: List[Dict[str, Any]], tasks: List[Dict[str, Any]],
+                 bcfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    cmd = bcfg.get("claude_command") or "claude"
+    if not shutil.which(cmd):
+        logit(f"brief summarizer: claude but '{cmd}' was not found; using the notes as-is", "WARN")
+        return None
+    me = mcfg.get("my_name", "Weston")
+    payload = {
+        "meeting": mcfg["name"], "date": day.isoformat(), "start": mcfg["start"],
+        "previous_notes": [{"date": n["date"].isoformat(), "notes": n["text"][:7000]} for n in notes],
+        "open_todoist_tasks": tasks[:150],
+    }
+    prompt = (
+        f"You are preparing {me}, an Epic/IT systems administrator, for a recurring meeting "
+        f"('{mcfg['name']}') that starts in about 30 minutes. Using the previous meetings' notes and "
+        f"{me}'s open Todoist tasks below, write a short pre-meeting brief. Only use facts from the input; "
+        "do not invent status. Reply with ONLY a JSON object with these keys:\n"
+        '  "recap": 2-4 sentences on what was discussed last time and where things stood;\n'
+        '  "open_items": list of {"item": str, "owner": str or "", "from": "YYYY-MM-DD"} - action items from '
+        "the notes that may still be open (most recent first, at most 12; " f"owner '{me}' for his own);\n"
+        '  "follow_ups": list of short questions or topics worth raising this time (at most 6);\n'
+        '  "related_tasks": list of Todoist task titles (copied exactly) relevant to this meeting (at most 8).\n\n'
+        + json.dumps(payload, indent=1, default=str))
+    args = [cmd, "-p", "--output-format", "text"]
+    if bcfg.get("claude_model"):
+        args += ["--model", str(bcfg["claude_model"])]
+    try:
+        res = subprocess.run(args, input=prompt, capture_output=True, text=True,
+                             timeout=int(bcfg.get("claude_timeout_seconds", 300)))
+        m = re.search(r"\{.*\}", res.stdout, re.S)
+        if res.returncode != 0 or not m:
+            raise ValueError(f"rc={res.returncode} {(res.stderr or res.stdout).strip()[:200]}")
+        out = json.loads(m.group(0))
+        return {"recap": str(out.get("recap", "")).strip(),
+                "open_items": [i for i in out.get("open_items", []) if isinstance(i, dict) and i.get("item")],
+                "follow_ups": [str(x) for x in out.get("follow_ups", []) if str(x).strip()],
+                "related_tasks": [str(x) for x in out.get("related_tasks", []) if str(x).strip()]}
+    except Exception as ex:
+        logit(f"Claude brief failed ({ex}); using the notes as-is", "WARN")
+        return None
+
+
+def build_brief(mcfg: Dict[str, Any], day: date, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    bcfg = cfg.get("brief") or {}
+    exclude = (cfg.get("archive") or {}).get("exclude", ["*Template*"])
+    notes = meeting_notes_before(mcfg, day, int(bcfg.get("recent_notes", 3)), exclude)
+    tasks = todoist_tasks(bcfg)
+    me = str(mcfg.get("my_name", "")).lower()
+    brief = None
+    if str(bcfg.get("summarizer", "claude")).lower() == "claude" and (notes or tasks):
+        brief = claude_brief(mcfg, day, notes, tasks, bcfg)
+    if brief is None:  # straight from the notes
+        last = notes[0] if notes else None
+        recap = ""
+        if last:
+            recap = ("Topics: " + "; ".join(last["topics"]) + ". ") if last["topics"] else ""
+            recap += " ".join(last["takeaways"][:4]) if last["takeaways"] else "(see the notes for details)"
+        items = []
+        for n in notes:
+            for a in n["actions"]:
+                owner = a.split(":", 1)[0] if ":" in a[:40] else ""
+                items.append({"item": a.split(":", 1)[1].strip() if owner else a, "owner": owner,
+                              "from": n["date"].isoformat()})
+        brief = {"recap": recap, "open_items": items[:12], "follow_ups": [], "related_tasks": []}
+    mine = [i for i in brief["open_items"] if me and me in str(i.get("owner", "")).lower()]
+    brief["open_items"] = mine + [i for i in brief["open_items"] if i not in mine]
+    brief.update({"name": mcfg["name"], "day": day, "start": at(day, mcfg["start"]), "end": at(day, mcfg["end"]),
+                  "notes": notes, "my_name": mcfg.get("my_name", "You"),
+                  "summarized": bool(brief.get("follow_ups") or brief.get("related_tasks"))})
+    return brief
+
+
+def render_brief_text(b: Dict[str, Any]) -> str:
+    L = [f"Pre-meeting brief: {b['name']}", f"{fmt_day(b['day'])}, {fmt_time(b['start'])} - {fmt_time(b['end'])}", ""]
+    last = b["notes"][0]["date"] if b["notes"] else None
+    L += [f"LAST TIME ({fmt_day(last)})" if last else "LAST TIME", "  " + (b["recap"] or "No previous notes found."), ""]
+    L.append("OPEN ACTION ITEMS")
+    L += [f"  - {i['item']}" + (f" [{i['owner']}]" if i.get("owner") else "") + (f" ({i['from']})" if i.get("from") else "")
+          for i in b["open_items"]] or ["  (none recorded)"]
+    if b["follow_ups"]:
+        L += ["", "WORTH RAISING"] + [f"  - {x}" for x in b["follow_ups"]]
+    if b["related_tasks"]:
+        L += ["", "YOUR RELATED TODOIST TASKS"] + [f"  - {x}" for x in b["related_tasks"]]
+    if b["notes"]:
+        L += ["", "Based on notes from: " + ", ".join(n["date"].isoformat() for n in b["notes"])]
+    return "\n".join(L) + "\n"
+
+
+def render_brief_html(b: Dict[str, Any]) -> str:
+    e = html.escape
+    me = str(b["my_name"]).lower()
+
+    def ul(items: List[str]) -> str:
+        return "<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul>" if items else "<p><i>None recorded</i></p>"
+
+    last = b["notes"][0]["date"] if b["notes"] else None
+    items = []
+    for i in b["open_items"]:
+        owner = str(i.get("owner", ""))
+        tag = f" <b>[{e(owner)}]</b>" if owner and me in owner.lower() else (f" [{e(owner)}]" if owner else "")
+        items.append(f"{e(str(i['item']))}{tag}" + (f" <span style=\"color:#777\">({e(str(i['from']))})</span>" if i.get("from") else ""))
+    parts = [
+        "<html><body style=\"font-family:Segoe UI,Arial,sans-serif;font-size:15px;color:#222;max-width:760px\">",
+        f"<h2 style=\"margin-bottom:2px\">{e(b['name'])}</h2>",
+        f"<p style=\"margin-top:0;color:#555\">{e(fmt_day(b['day']))}, {fmt_time(b['start'])} - {fmt_time(b['end'])}</p>",
+        f"<h3>Last time{' (' + e(fmt_day(last)) + ')' if last else ''}</h3><p>{e(b['recap'] or 'No previous notes found.')}</p>",
+        f"<h3>Open action items</h3>{ul(items)}",
+    ]
+    if b["follow_ups"]:
+        parts.append(f"<h3>Worth raising</h3>{ul([e(x) for x in b['follow_ups']])}")
+    if b["related_tasks"]:
+        parts.append(f"<h3>Your related Todoist tasks</h3>{ul([e(x) for x in b['related_tasks']])}")
+    if b["notes"]:
+        parts.append("<p style=\"color:#777;font-size:12px\">Based on notes from "
+                     + ", ".join(e(n["date"].isoformat()) for n in b["notes"]) + "</p>")
+    return "".join(parts) + "</body></html>"
+
+
+def next_occurrence(m: Dict[str, Any], today: Optional[date] = None) -> date:
+    today = today or date.today()
+    day = today + timedelta(days=(WEEKDAYS.index(str(m["weekday"]).lower()) - today.weekday()) % 7)
+    while not off_cycle_ok(m, day):
+        day += timedelta(days=7)
+    return day
+
+
+def run_briefs(cfg: Dict[str, Any], selected: List[Dict[str, Any]], args: argparse.Namespace,
+               fixed_day: Optional[date], ecfg: Dict[str, Any]) -> int:
+    """Send briefs for meetings starting ~minutes_before from now (or the named meetings). Returns an exit code."""
+    bcfg = cfg.get("brief") or {}
+    before = int(bcfg.get("minutes_before", 30))
+    slack = timedelta(minutes=int(bcfg.get("window_minutes", 10)))
+    state_file = Path(str(bcfg.get("state_file", "~/.config/meeting_notes/briefs_sent.json"))).expanduser()
+    try:
+        sent = json.loads(state_file.read_text()) if state_file.is_file() else {}
+    except (OSError, ValueError):
+        sent = {}
+    now = datetime.now().astimezone()
+    code = 0
+    for m in selected:
+        if m.get("brief", True) is False:
+            continue
+        if args.meeting or fixed_day:
+            day = fixed_day or next_occurrence(m, now.date())
+        else:
+            day = now.date()
+            due = at(day, m["start"]) - timedelta(minutes=before)
+            if day.weekday() != WEEKDAYS.index(str(m["weekday"]).lower()) or not off_cycle_ok(m, day) \
+                    or abs(now - due) > slack:
+                continue
+        key = f"{m['name']}|{day.isoformat()}"
+        if key in sent and not (args.force or args.dry_run):
+            logit(f"[{m['name']}] brief for {day} already sent {sent[key]}")
+            continue
+        b = build_brief(m, day, cfg)
+        logit(f"[{m['name']}] brief for {day}: {len(b['notes'])} previous note(s), {len(b['open_items'])} open item(s), "
+              f"{'Claude' if b['summarized'] else 'from notes'}")
+        if args.dry_run:
+            print(render_brief_text(b))
+            continue
+        mail = dict(ecfg)
+        mail["to"] = args.to or bcfg.get("to") or m.get("to") or ecfg.get("to")
+        subject = str(bcfg.get("subject") or "Brief: {name} - {date} {time}")
+        try:
+            send_email(mail, subject.format(name=m["name"], date=day.strftime("%a %m/%d"), time=fmt_time(b["start"])),
+                       render_brief_text(b), render_brief_html(b))
+        except (MeetingError, ConfigError) as ex:
+            logit(f"[{m['name']}] brief not sent: {ex}", "ERROR")
+            code = 2
+            continue
+        logit(f"[{m['name']}] Emailed brief for {day} to {mail['to']}")
+        print(f"[{m['name']}] Emailed brief for {day} to {mail['to']}")
+        sent[key] = now.strftime("%Y-%m-%d %H:%M")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(dict(sorted(sent.items())[-200:]), indent=1))
+    return code
+
+
 def print_candidates(convs: List[Dict[str, Any]], window: tuple, gap: int, min_ov: int) -> None:
     print(f"Meeting must start between {fmt_time(window[0])} and {fmt_time(window[1])} "
           f"(scheduled {fmt_time(window[2])} - {fmt_time(window[3])})")
@@ -658,6 +907,8 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="Overwrite an existing notes file for that date")
     p.add_argument("--to", help="Override the email recipient(s)")
     p.add_argument("--config", help="Path to yml config")
+    p.add_argument("--brief", action="store_true", help="Email pre-meeting briefs for meetings starting in ~brief.minutes_before minutes "
+                                                          "(with --meeting/--date: that meeting's brief now)")
     p.add_argument("--archive-only", action="store_true", help="Only archive old notes in the selected meetings' folders")
     p.add_argument("--archive-dir", action="append", help="Archive this folder (keep newest notes, rest into year folders) and exit; repeatable")
     p.add_argument("--logfolder", default=None, help="Folder for logs; file is <script>_YYMMDD.log (default: /usr/local/logs)")
@@ -700,7 +951,7 @@ def main() -> None:
             logit(f"Finalized parameters: config={cfg_path} meetings={[m['name'] for m in selected]} date={fixed_day} "
                   f"conversation={args.conversation} list={args.list} sync={args.sync} dry_run={args.dry_run} "
                   f"email={args.email} no_email={args.no_email} to={args.to} logfolder={LOGFOLDER} "
-                  f"archive_only={args.archive_only} archive_dir={args.archive_dir}")
+                  f"archive_only={args.archive_only} archive_dir={args.archive_dir} brief={args.brief}")
 
         acfg = cfg.get("archive") or {}
         def keep_for(m: Optional[Dict[str, Any]] = None) -> int:
@@ -716,6 +967,9 @@ def main() -> None:
                 n = archive_notes(Path(str(m["output_dir"])).expanduser(), keep_for(m), exclude, args.dry_run)
                 logit(f"[{m['name']}] Archive: {n} file(s) {'would be ' if args.dry_run else ''}moved")
             exit_script(0)
+
+        if args.brief:
+            exit_script(run_briefs(cfg, selected, args, fixed_day, ecfg))
 
         if args.sync:
             run_sync(bcfg)
