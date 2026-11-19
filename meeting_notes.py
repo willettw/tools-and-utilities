@@ -15,6 +15,18 @@ PURPOSE:
     Use --list to see every conversation for the day, and --conversation to pick exact ones
     when the automatic time-window match is wrong.
 
+    Matching: a conversation is the meeting when it starts near `start` (early_minutes /
+    start_slack_minutes) and overlaps the scheduled start-end span; later conversations that
+    start before `end` are merged in, so back-to-back meetings with the same people (e.g.
+    Weekly Sr IT running into PR Core Systems) become one set of notes. Without --date, each
+    meeting uses its most recent occurrence that has already ended, so one cron line can run
+    every meeting several times a day; a note that already exists is skipped quietly.
+
+    Archiving: after each run the meeting's output_dir keeps its newest `keep_recent` notes
+    (default 5) at the top level and moves older ones into <output_dir>/<YYYY>/. A note's date
+    comes from its file name, its "# ... - Weekday, Month D, YYYY" heading, or its year folder.
+    --archive-only tidies the configured meetings' folders; --archive-dir tidies any folder.
+
 USAGE:
     python3 meeting_notes.py [OPTIONS]
 
@@ -29,6 +41,8 @@ EXAMPLES:
     python3 meeting_notes.py --sync --verbose
     python3 meeting_notes.py --debug
     python3 meeting_notes.py --config custom_meeting_notes.yml
+    python3 meeting_notes.py --archive-only --dry-run
+    python3 meeting_notes.py --archive-dir "/home/wwillett/knowledgebase/Work/Meeting Notes/Neil Call"
 
 EXIT CODES:
     0 = Success (including "no conversation matched", which is logged as WARN)
@@ -40,13 +54,19 @@ REQUIREMENTS:
     - Bee conversations synced to bee.knowledgebase_dir (sync_bee_ai.py, or use --sync with the Bee CLI)
     - Reachable SMTP relay (email block in the yml), only for meetings that send email
 
-VERSION: 1.1.0
+VERSION: 1.2.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-22)
     1.1.0 - Multiple meetings, per-meeting output_dir, notes saved as markdown, email only on request (2026-10-22)
+    1.2.0 - Per-meeting `end` and overlap-based matching (merges back-to-back meetings, ignores chatter
+            just before the start); default run picks each meeting's latest finished occurrence and
+            skips notes that already exist; archiving of all but the newest keep_recent notes into
+            year folders (--archive-only, --archive-dir); logging standard: --logfile replaced by
+            --logfolder, log is <logfolder>/<script>_YYMMDD.log (default /usr/local/logs) (2026-11-19)
 """
 
 import argparse
+import fnmatch
 import getpass
 import html
 import re
@@ -65,7 +85,11 @@ SCRIPT_NAME = Path(__file__).stem
 CONFIG_FILENAME = f"{SCRIPT_NAME}.yml"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
-LOGFILE: Optional[str] = None
+DEFAULT_LOGFOLDER = "/usr/local/logs"
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+          "september", "october", "november", "december"]
+
+LOGFOLDER: Optional[str] = None
 VERBOSE = False
 DEBUG = False
 
@@ -81,11 +105,15 @@ class MeetingError(Exception):
 # --------------------------------------------------------------------------
 # Logging
 # --------------------------------------------------------------------------
-def logit(msg: str, status: str = "INFO", logFile: Optional[str] = None,
+def log_path(logFolder: Optional[str] = None) -> Path:
+    folder = Path(logFolder or LOGFOLDER or DEFAULT_LOGFOLDER).expanduser()
+    return folder / f"{SCRIPT_NAME}_{datetime.now().strftime('%y%m%d')}.log"
+
+
+def logit(msg: str, status: str = "INFO", logFolder: Optional[str] = None,
           debug: Optional[bool] = None, verbose: Optional[bool] = None,
           clearlog: bool = False) -> None:
-    """Timestamped file logger; debug/verbose also echo to stdout."""
-    logFile = logFile or LOGFILE or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")
+    """Append '<YYYYMMDD:HHMMSS> <status> <msg>' to <logFolder>/<script>_YYMMDD.log; debug/verbose also echo to stdout."""
     debug = DEBUG if debug is None else debug
     verbose = VERBOSE if verbose is None else verbose
     status = (status or "INFO").upper()
@@ -94,7 +122,7 @@ def logit(msg: str, status: str = "INFO", logFile: Optional[str] = None,
     elif verbose and status == "DEBUG":
         status = "INFO"
     line = f"{datetime.now().strftime('%Y%m%d:%H%M%S')} {status} {msg}"
-    path = Path(logFile).expanduser()
+    path = log_path(logFolder)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w" if clearlog else "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
@@ -107,8 +135,7 @@ def exit_script(code: int) -> None:
         logit(f"{SCRIPT_NAME} Completed")
     else:
         logit(f"{SCRIPT_NAME} Exiting with errors (exit code {code})", "ERROR")
-    path = Path(LOGFILE or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")).expanduser()
-    with open(path, "a", encoding="utf-8") as fh:
+    with open(log_path(), "a", encoding="utf-8") as fh:
         fh.write("\n\n")
     sys.exit(code)
 
@@ -154,9 +181,15 @@ def load_config(path: Path) -> Dict[str, Any]:
         if str(m["weekday"]).lower() not in WEEKDAYS:
             raise ConfigError(f"{label}: weekday must be one of {WEEKDAYS}")
         try:
-            datetime.strptime(str(m["start"]), "%H:%M")
+            st = datetime.strptime(str(m["start"]), "%H:%M")
         except ValueError:
             raise ConfigError(f"{label}: start must look like HH:MM")
+        m.setdefault("end", (st + timedelta(hours=1)).strftime("%H:%M"))
+        try:
+            if datetime.strptime(str(m["end"]), "%H:%M") <= st:
+                raise ConfigError(f"{label}: end must be after start")
+        except ValueError:
+            raise ConfigError(f"{label}: end must look like HH:MM")
         if not m.get("output_dir"):
             raise ConfigError(f"{label}: output_dir is required")
         m["every_weeks"] = int(m.get("every_weeks") or 1)
@@ -242,27 +275,49 @@ def load_day(kb_dir: Path, day: date) -> List[Dict[str, Any]]:
     return sorted(convs.values(), key=lambda c: c["start"])
 
 
+def at(day: date, hhmm: str) -> datetime:
+    h, m = map(int, str(hhmm).split(":"))
+    return datetime.combine(day, time(h, m)).astimezone()
+
+
 def meeting_window(day: date, mcfg: Dict[str, Any]) -> tuple:
-    """(earliest, latest) start time, local, for a conversation to count as the start of the meeting."""
-    h, m = map(int, str(mcfg.get("start", "10:00")).split(":"))
-    start = datetime.combine(day, time(h, m)).astimezone()
+    """(earliest start, latest start, scheduled start, scheduled end), local, for matching conversations."""
+    start, end = at(day, mcfg.get("start", "10:00")), at(day, mcfg["end"])
     return (start - timedelta(minutes=int(mcfg.get("early_minutes", 15))),
-            start + timedelta(minutes=int(mcfg.get("start_slack_minutes", 20))))
+            start + timedelta(minutes=int(mcfg.get("start_slack_minutes", 20))), start, end)
 
 
-def select_meeting(convs: List[Dict[str, Any]], window: tuple, merge_gap_minutes: int = 3) -> List[Dict[str, Any]]:
-    """Conversations starting inside `window`, plus any that follow within merge_gap_minutes (Bee splits long meetings)."""
-    lo, hi = window
-    chosen = [c for c in convs if lo <= c["start"] <= hi]
-    if not chosen:
-        return []
-    end = max(c["end"] for c in chosen)
+def overlap_minutes(c: Dict[str, Any], start: datetime, end: datetime) -> float:
+    return max(0.0, (min(c["end"], end) - max(c["start"], start)).total_seconds() / 60)
+
+
+def select_meeting(convs: List[Dict[str, Any]], window: tuple, merge_gap_minutes: int = 3,
+                   min_overlap_minutes: int = 10) -> List[Dict[str, Any]]:
+    """The conversation(s) that make up the meeting.
+
+    First: one starting inside [earliest, latest] that overlaps the scheduled span by
+    min_overlap_minutes, or for at least half its own length (skips chatter just before the start).
+    Then: each later conversation that starts within merge_gap_minutes of the previous one's end
+    and at least 5 minutes before the scheduled end (Bee splits long meetings; a longer gap means
+    the meeting is over).
+    """
+    lo, hi, start, end = window
+    first = None
     for c in convs:
-        if c in chosen or c["start"] < chosen[0]["start"]:
+        dur = max((c["end"] - c["start"]).total_seconds() / 60, 1)
+        ov = overlap_minutes(c, start, end)
+        if lo <= c["start"] <= hi and (ov >= min_overlap_minutes or ov >= dur / 2):
+            first = c
+            break
+    if not first:
+        return []
+    chosen, running_end = [first], first["end"]
+    for c in convs:
+        if c["start"] <= first["start"]:
             continue
-        if c["start"] - end <= timedelta(minutes=merge_gap_minutes):
+        if c["start"] - running_end <= timedelta(minutes=merge_gap_minutes) and c["start"] <= end - timedelta(minutes=5):
             chosen.append(c)
-            end = max(end, c["end"])
+            running_end = max(running_end, c["end"])
     return sorted(chosen, key=lambda c: c["start"])
 
 
@@ -391,6 +446,84 @@ def default_meeting_day(weekday: str, today: Optional[date] = None) -> date:
     return today - timedelta(days=(today.weekday() - WEEKDAYS.index(weekday.lower())) % 7)
 
 
+def latest_finished_day(m: Dict[str, Any], now: Optional[datetime] = None) -> date:
+    """Most recent on-cycle occurrence whose scheduled end (+ ready_after_minutes for Bee) has passed."""
+    now = now or datetime.now().astimezone()
+    day = default_meeting_day(str(m["weekday"]), now.date())
+    ready = timedelta(minutes=int(m.get("ready_after_minutes", 30)))
+    while not off_cycle_ok(m, day) or at(day, m["end"]) + ready > now:
+        day -= timedelta(days=7)
+    return day
+
+
+# --------------------------------------------------------------------------
+# Archiving
+# --------------------------------------------------------------------------
+def note_date(path: Path) -> date:
+    """Best guess at a note's meeting date: file name, then heading, then year folder, then mtime."""
+    name = path.stem
+    m = re.search(r"(20\d{2}|19\d{2})[ _.-]?(\d{1,2})[ _.-]?(\d{1,2})(?!\d)", name)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:600]
+        m = re.search(r"(" + "|".join(MONTHS) + r")\s+(\d{1,2}),\s+(\d{4})", head, re.I)
+        if m:
+            return date(int(m.group(3)), MONTHS.index(m.group(1).lower()) + 1, int(m.group(2)))
+    except OSError:
+        pass
+    folder_year = int(path.parent.name) if re.fullmatch(r"\d{4}", path.parent.name) else None
+    m = re.search(r"(?<!\d)(\d{1,2})_(\d{1,2})_(\d{2})(?!\d)", name)  # 2_17_14
+    if m:
+        try:
+            return date(2000 + int(m.group(3)), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            pass
+    mtime = date.fromtimestamp(path.stat().st_mtime)
+    if folder_year:
+        m = re.search(r"(" + "|".join(MONTHS) + r")\s+(\d{1,2})", name, re.I)
+        if m:
+            try:
+                return date(folder_year, MONTHS.index(m.group(1).lower()) + 1, int(m.group(2)))
+            except ValueError:
+                pass
+        return mtime if mtime.year == folder_year else date(folder_year, 1, 1)
+    return mtime
+
+
+def archive_notes(folder: Path, keep: int = 5, exclude: Optional[List[str]] = None, dry_run: bool = False) -> int:
+    """Keep the newest `keep` notes in `folder`, move the rest to <folder>/<YYYY>/. Returns files moved."""
+    if not folder.is_dir():
+        return 0
+    exclude = exclude if exclude is not None else ["*Template*"]
+    notes = [p for p in folder.glob("*.md")]
+    notes += [p for d in folder.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}", d.name) for p in d.glob("*.md")]
+    notes = [p for p in notes if not any(fnmatch.fnmatch(p.name, pat) for pat in exclude)]
+    ranked = sorted(notes, key=lambda p: (note_date(p), p.name), reverse=True)
+    moved = 0
+    for i, p in enumerate(ranked):
+        dest_dir = folder if i < keep else folder / str(note_date(p).year)
+        if p.parent == dest_dir:
+            continue
+        dest = dest_dir / p.name
+        if dest.exists():
+            logit(f"Archive: {dest} already exists; left {p} where it is", "WARN")
+            continue
+        logit(f"Archive: {'would move' if dry_run else 'moved'} {p.relative_to(folder)} -> {dest.relative_to(folder)}")
+        if not dry_run:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            p.rename(dest)
+        moved += 1
+    if not dry_run:
+        for d in folder.iterdir():
+            if d.is_dir() and re.fullmatch(r"\d{4}", d.name) and not any(d.iterdir()):
+                d.rmdir()
+    return moved
+
+
 def off_cycle_ok(m: Dict[str, Any], day: date) -> bool:
     """True if `day` falls on the meeting's every_weeks cycle counted from anchor_date."""
     if m["every_weeks"] <= 1:
@@ -437,28 +570,40 @@ def save_notes(mcfg: Dict[str, Any], day: date, text: str, force: bool = False) 
     return path
 
 
-def print_candidates(convs: List[Dict[str, Any]], window: tuple, gap: int) -> None:
-    print(f"Meeting must start between {fmt_time(window[0])} and {fmt_time(window[1])}")
+def print_candidates(convs: List[Dict[str, Any]], window: tuple, gap: int, min_ov: int) -> None:
+    print(f"Meeting must start between {fmt_time(window[0])} and {fmt_time(window[1])} "
+          f"(scheduled {fmt_time(window[2])} - {fmt_time(window[3])})")
     if not convs:
         print("No conversations found for that date.")
-    picked = {c["id"] for c in select_meeting(convs, window, gap)}
+    picked = {c["id"] for c in select_meeting(convs, window, gap, min_ov)}
     for c in convs:
         hit = "*" if c["id"] in picked else " "
         print(f"{hit} {c['id']}  {fmt_time(c['start']):>8} - {fmt_time(c['end']):<8} {c['title']}")
     print("(* = selected as the meeting; use --conversation ID to choose explicitly)")
 
 
-def run_meeting(mcfg: Dict[str, Any], day: date, args: argparse.Namespace, kb: Path, ecfg: Dict[str, Any]) -> None:
+def run_meeting(mcfg: Dict[str, Any], day: date, args: argparse.Namespace, kb: Path, ecfg: Dict[str, Any],
+                explicit_day: bool = False) -> None:
     """Find the meeting's conversations for `day`, save the notes, and email them if requested."""
     name = mcfg["name"]
-    convs = load_day(kb, day)
     window = meeting_window(day, mcfg)
     gap = int(mcfg.get("merge_gap_minutes", 3))
+    min_ov = int(mcfg.get("min_overlap_minutes", 10))
+    existing = Path(str(mcfg["output_dir"])).expanduser() / f"{day.strftime('%Y%m%d')}.md"
+    already = existing.exists() or any(existing.parent.glob(f"[0-9][0-9][0-9][0-9]/{existing.name}"))
+    if already and not (args.force or args.list or args.dry_run or mcfg.get("overwrite", False)):
+        if explicit_day:
+            logit(f"[{name}] notes for {day} already exist; not overwritten (use --force)", "WARN")
+            print(f"[{name}] WARNING: notes for {day} already exist; not overwritten (use --force)")
+        else:
+            logit(f"[{name}] notes for {day} already saved")
+        return
+    convs = load_day(kb, day)
     logit(f"[{name}] {len(convs)} conversation(s) on {day}")
 
     if args.list:
         print(f"== {name} ({day})")
-        print_candidates(convs, window, gap)
+        print_candidates(convs, window, gap, min_ov)
         return
 
     if args.conversation:
@@ -467,7 +612,7 @@ def run_meeting(mcfg: Dict[str, Any], day: date, args: argparse.Namespace, kb: P
         if missing:
             raise MeetingError(f"[{name}] Conversation(s) not found on {day}: {', '.join(sorted(missing))} (try --list)")
     else:
-        chosen = select_meeting(convs, window, gap)
+        chosen = select_meeting(convs, window, gap, min_ov)
     if not chosen:
         hint = "" if convs else f" No synced conversations for that date in {kb} (try --sync)."
         logit(f"[{name}] No conversation matched the meeting window on {day}.{hint} Nothing written.", "WARN")
@@ -500,7 +645,7 @@ def run_meeting(mcfg: Dict[str, Any], day: date, args: argparse.Namespace, kb: P
 
 
 def main() -> None:
-    global LOGFILE, VERBOSE, DEBUG
+    global LOGFOLDER, VERBOSE, DEBUG
     p = argparse.ArgumentParser(description="Save (and optionally email) notes from your weekly meetings using Bee conversations")
     p.add_argument("--meeting", action="append", help="Only run the named meeting(s) from the yml; repeatable (default: all)")
     p.add_argument("--date", help="Meeting date YYYY-MM-DD (default: most recent configured weekday)")
@@ -513,7 +658,9 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="Overwrite an existing notes file for that date")
     p.add_argument("--to", help="Override the email recipient(s)")
     p.add_argument("--config", help="Path to yml config")
-    p.add_argument("--logfile", help="Log file path")
+    p.add_argument("--archive-only", action="store_true", help="Only archive old notes in the selected meetings' folders")
+    p.add_argument("--archive-dir", action="append", help="Archive this folder (keep newest notes, rest into year folders) and exit; repeatable")
+    p.add_argument("--logfolder", default=None, help="Folder for logs; file is <script>_YYMMDD.log (default: /usr/local/logs)")
     p.add_argument("--verbose", action="store_true", help="Enable verbose output")
     p.add_argument("--debug", action="store_true", help="Enable debug output")
     args = p.parse_args()
@@ -528,7 +675,7 @@ def main() -> None:
     lc = cfg.get("logging") or {}
     VERBOSE = args.verbose or bool(lc.get("verbose", False))
     DEBUG = args.debug or bool(lc.get("debug", False))
-    LOGFILE = args.logfile or lc.get("logfile") or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")
+    LOGFOLDER = args.logfolder or lc.get("logfolder") or DEFAULT_LOGFOLDER
     logit(f"Starting {SCRIPT_NAME}", clearlog=bool(lc.get("clearlog", False)))
 
     bcfg, ecfg = cfg["bee"], dict(cfg["email"])
@@ -552,16 +699,29 @@ def main() -> None:
         if VERBOSE or DEBUG:
             logit(f"Finalized parameters: config={cfg_path} meetings={[m['name'] for m in selected]} date={fixed_day} "
                   f"conversation={args.conversation} list={args.list} sync={args.sync} dry_run={args.dry_run} "
-                  f"email={args.email} no_email={args.no_email} to={args.to} logfile={LOGFILE}")
+                  f"email={args.email} no_email={args.no_email} to={args.to} logfolder={LOGFOLDER} "
+                  f"archive_only={args.archive_only} archive_dir={args.archive_dir}")
+
+        acfg = cfg.get("archive") or {}
+        def keep_for(m: Optional[Dict[str, Any]] = None) -> int:
+            return int((m or {}).get("keep_recent", acfg.get("keep_recent", 5)))
+        exclude = acfg.get("exclude", ["*Template*"])
+        if args.archive_dir:
+            for d in args.archive_dir:
+                n = archive_notes(Path(d).expanduser(), keep_for(), exclude, args.dry_run)
+                logit(f"Archive: {d}: {n} file(s) {'would be ' if args.dry_run else ''}moved")
+            exit_script(0)
+        if args.archive_only:
+            for m in selected:
+                n = archive_notes(Path(str(m["output_dir"])).expanduser(), keep_for(m), exclude, args.dry_run)
+                logit(f"[{m['name']}] Archive: {n} file(s) {'would be ' if args.dry_run else ''}moved")
+            exit_script(0)
 
         if args.sync:
             run_sync(bcfg)
         kb = Path(bcfg["knowledgebase_dir"]).expanduser()
         for m in selected:
-            day = fixed_day or default_meeting_day(str(m["weekday"]))
-            if not fixed_day:
-                while not off_cycle_ok(m, day):
-                    day -= timedelta(days=7)
+            day = fixed_day or latest_finished_day(m)
             if fixed_day and not args.meeting and len(cfg["meeting"]) > 1 and day.weekday() != WEEKDAYS.index(str(m["weekday"]).lower()):
                 logit(f"[{m['name']}] skipped: {day} is not a {m['weekday']} (use --meeting to force)")
                 continue
@@ -569,11 +729,15 @@ def main() -> None:
                 logit(f"[{m['name']}] skipped: {day} is not in its every-{m['every_weeks']}-week cycle (use --meeting to force)")
                 continue
             try:
-                run_meeting(m, day, args, kb, ecfg)
+                run_meeting(m, day, args, kb, ecfg, explicit_day=bool(fixed_day))
             except MeetingError as ex:
                 logit(str(ex), "ERROR")
                 print(f"ERROR: {ex}", file=sys.stderr)
                 exit_code = 2
+            if not (args.list or args.dry_run):
+                n = archive_notes(Path(str(m["output_dir"])).expanduser(), keep_for(m), exclude)
+                if n:
+                    logit(f"[{m['name']}] Archive: moved {n} older note(s) into year folders")
     except ConfigError as ex:
         logit(str(ex), "ERROR")
         print(f"ERROR: {ex}", file=sys.stderr)

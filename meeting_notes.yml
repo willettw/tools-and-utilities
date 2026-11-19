@@ -11,52 +11,70 @@ bee:
   sync_recent_days: 3                              # --sync pulls this many recent days of conversations first
   sync_timeout_seconds: 600
 
-# Each entry under `meeting:` is one scheduled meeting; add more entries to cover more meetings
-# (a single mapping instead of a list also works). Every meeting needs a unique `name` and an `output_dir`.
-# Schedule each one in cron with its own line, e.g.:
-#   0 11 * * 4 /usr/local/bin/meeting_notes.py --meeting "Weekly Sr IT"
+# Each entry under `meeting:` is one scheduled meeting. Every meeting needs a unique `name` and an `output_dir`.
+# One cron line runs them all (each picks its latest occurrence that has ended; existing notes are skipped):
+#   0 12,16,20 * * 1-5 /usr/local/bin/meeting_notes.py --sync
+# Matching: a conversation starting between start-early_minutes and start+start_slack_minutes that overlaps
+# start-end is the meeting; later ones starting within merge_gap_minutes of it (and before `end`) are merged in.
 meeting:
+  - name: Cogito Systems Call
+    weekday: monday
+    start: "14:00"
+    end: "15:00"
+    output_dir: "/home/wwillett/knowledgebase/Work/Meeting Notes/Cogito Systems Call"
+    send_email: false
+    my_name: Weston
+    ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
+
+  - name: Iris ODBA Weekly Call
+    weekday: wednesday
+    start: "10:00"
+    end: "11:00"
+    output_dir: "/home/wwillett/knowledgebase/Work/Meeting Notes/Iris ODBA Weekly Call"
+    send_email: false
+    my_name: Weston
+    ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
+
   - name: Weekly Sr IT
-    weekday: thursday          # used to pick the default date (most recent such day, today included)
-    start: "10:00"             # local time the meeting normally starts
-    output_dir: "/home/wwillett/knowledgebase/Work/Epic/Meeting Notes/Weekly Sr IT"   # notes are written here as <YYYYMMDD>.md
+    # Weekly Senior IT (10:00) runs straight into PR Core Systems (10:30) with the same people:
+    # treated as one meeting, 10:00-11:30, one set of notes.
+    weekday: thursday
+    start: "10:00"
+    end: "11:30"
+    output_dir: "/home/wwillett/knowledgebase/Work/Meeting Notes/Weekly Sr IT"
     overwrite: false           # false = never replace an existing note (it may have been edited); --force overrides
     send_email: false          # true = also email the notes (--email / --no-email override per run)
     to: null                   # null = email.to below
     subject: null              # null = email.subject below; {name} and {date} are available
-    early_minutes: 15          # a conversation may start this long before `start` and still be the meeting
+    early_minutes: 15          # the first conversation may start this long before `start`...
     start_slack_minutes: 20    # ...or up to this long after it
-    merge_gap_minutes: 3       # conversations starting within this many minutes of the meeting's end are merged in (Bee splits long recordings)
+    min_overlap_minutes: 10    # ...and must overlap start-end this much (or for half its own length)
+    merge_gap_minutes: 10      # a conversation starting within this many minutes of the last one's end (before `end`) is merged in
+                               # (10 so the PR Core Systems half is kept even when Bee splits it off; other meetings default to 3)
+    ready_after_minutes: 30    # default runs wait this long after `end` before looking for the meeting
     my_name: Weston            # Bee's label for you in transcripts
     ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]   # never listed as attendees
 
   - name: IFH/Epic Biweekly Technical Call
     weekday: thursday
-    start: "12:00"             # usually 12:00 - 1:00 PM
-    every_weeks: 2             # runs every other week, counted from anchor_date; off weeks are skipped (--meeting forces)
+    start: "12:00"
+    end: "13:00"
+    early_minutes: 25          # often starts as soon as Sr IT ends (11:40 on 11/05)
+    every_weeks: 2             # every other week, counted from anchor_date; off weeks are skipped (--meeting forces)
     anchor_date: 2026-10-22    # a date this meeting occurred
-    output_dir: "/home/wwillett/knowledgebase/Work/Epic/Meeting Notes/Epic Biweekly Technical Call"
-    overwrite: false
+    output_dir: "/home/wwillett/knowledgebase/Work/Meeting Notes/Epic Biweekly Technical Call"
     send_email: true
-    to: null
-    subject: null
-    early_minutes: 15
-    start_slack_minutes: 20
-    merge_gap_minutes: 3
     my_name: Weston
     ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
 
-  # - name: Example Monday Standup
-  #   weekday: monday
-  #   start: "09:30"
-  #   output_dir: "/home/wwillett/knowledgebase/Work/Institute/Meeting Notes"
-  #   send_email: true
-  #   my_name: Weston
+archive:
+  keep_recent: 5               # newest notes kept in each meeting folder; older ones go to <output_dir>/<YYYY>/
+  exclude: ["*Template*"]      # never moved
 
-email:                       # SMTP settings and defaults, used only when a meeting emails its notes
+email:                         # SMTP settings and defaults, used only when a meeting emails its notes
   smtp_host: smtp.iufh.local
   smtp_port: 25
-  from: null                 # null = <user>@<fqdn>
+  from: null                   # null = <user>@<fqdn>
   to: wwillett@institute.org
   subject: "{name} Notes - {date}"
 
@@ -64,4 +82,4 @@ logging:
   verbose: false
   debug: false
   clearlog: false
-  logfile: null   # null = ~/logs/meeting_notes.log
+  logfolder: "/usr/local/logs"   # log is written to <logfolder>/<scriptname>_YYMMDD.log
