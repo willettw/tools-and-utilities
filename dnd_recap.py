@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-dnd_recap.py - Email yourself a recap of last week's D&D session, built from Bee conversations
+dnd_recap.py - Email yourself a recap of each D&D game night, built from Bee conversations
 
 PURPOSE:
     Finds the Bee AI conversations captured during your weekly D&D night (default: the
@@ -14,13 +14,14 @@ PURPOSE:
     folder in the knowledgebase -- and emailed. An existing note is never overwritten unless
     --force (or output.overwrite) is set. If Claude can't be run, the
     recap falls back to Bee's own summaries (with a note saying so).
-    Designed to run from cron on Thursday morning for the previous week's session.
+    Designed to run from cron the morning after game night (Friday), with a Saturday retry in case
+    Bee hadn't synced the session yet; a run whose recap already exists exits without calling Claude.
 
 USAGE:
     python3 dnd_recap.py [OPTIONS]
 
 EXAMPLES:
-    python3 dnd_recap.py                          # previous Thursday
+    python3 dnd_recap.py                          # most recent Thursday before today
     python3 dnd_recap.py --date 2026-10-15
     python3 dnd_recap.py --date 2026-10-15 --list
     python3 dnd_recap.py --date 2026-10-15 --conversation 11313276
@@ -30,8 +31,8 @@ EXAMPLES:
     python3 dnd_recap.py --debug
     python3 dnd_recap.py --config custom_dnd_recap.yml
 
-CRON (Thursday 07:00, after sync_bee_ai.py at 05:00):
-    0 7 * * 4 /usr/local/bin/dnd_recap.py >/dev/null 2>&1
+CRON (Friday 07:00 for Thursday's game; Saturday 07:00 retries if it wasn't found):
+    0 7 * * 5,6 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/local/bin/dnd_recap.py --sync >/dev/null 2>&1
 
 EXIT CODES:
     0 = Success (including "no session found that week", which is logged as WARN)
@@ -45,9 +46,12 @@ REQUIREMENTS:
     - claude CLI logged in (recap.claude_binary); otherwise Bee summaries are used
     - Reachable SMTP server (email block in the yml)
 
-VERSION: 1.0.0
+VERSION: 1.1.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-22)
+    1.1.0 - Recap the morning after game night (cron Fri + Sat retry) instead of a week later; skip
+            early (no Claude call) when the recap already exists; email enabled; logging converted to
+            the logfolder standard (--logfolder / logging.logfolder, <script>_YYMMDD.log) (2026-11-19)
 """
 
 import argparse
@@ -69,7 +73,8 @@ SCRIPT_NAME = Path(__file__).stem
 CONFIG_FILENAME = f"{SCRIPT_NAME}.yml"
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
-LOGFILE: Optional[str] = None
+DEFAULT_LOGFOLDER = "/usr/local/logs"
+LOGFOLDER: Optional[str] = None
 VERBOSE = False
 DEBUG = False
 
@@ -107,11 +112,15 @@ class RecapError(Exception):
 # --------------------------------------------------------------------------
 # Logging
 # --------------------------------------------------------------------------
-def logit(msg: str, status: str = "INFO", logFile: Optional[str] = None,
+def log_path(logFolder: Optional[str] = None) -> Path:
+    folder = Path(logFolder or LOGFOLDER or DEFAULT_LOGFOLDER).expanduser()
+    return folder / f"{SCRIPT_NAME}_{datetime.now().strftime('%y%m%d')}.log"
+
+
+def logit(msg: str, status: str = "INFO", logFolder: Optional[str] = None,
           debug: Optional[bool] = None, verbose: Optional[bool] = None,
           clearlog: bool = False) -> None:
     """Timestamped file logger; debug/verbose also echo to stdout."""
-    logFile = logFile or LOGFILE or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")
     debug = DEBUG if debug is None else debug
     verbose = VERBOSE if verbose is None else verbose
     status = (status or "INFO").upper()
@@ -120,7 +129,7 @@ def logit(msg: str, status: str = "INFO", logFile: Optional[str] = None,
     elif verbose and status == "DEBUG":
         status = "INFO"
     line = f"{datetime.now().strftime('%Y%m%d:%H%M%S')} {status} {msg}"
-    path = Path(logFile).expanduser()
+    path = log_path(logFolder)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w" if clearlog else "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
@@ -133,7 +142,7 @@ def exit_script(code: int) -> None:
         logit(f"{SCRIPT_NAME} Completed")
     else:
         logit(f"{SCRIPT_NAME} Exiting with errors (exit code {code})", "ERROR")
-    path = Path(LOGFILE or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")).expanduser()
+    path = log_path()
     with open(path, "a", encoding="utf-8") as fh:
         fh.write("\n\n")
     sys.exit(code)
@@ -442,8 +451,8 @@ def print_candidates(convs: List[Dict[str, Any]], window: tuple, scfg: Dict[str,
 
 
 def main() -> None:
-    global LOGFILE, VERBOSE, DEBUG
-    p = argparse.ArgumentParser(description="Recap last week's D&D session from Bee conversations")
+    global LOGFOLDER, VERBOSE, DEBUG
+    p = argparse.ArgumentParser(description="Recap the last D&D game night from Bee conversations")
     p.add_argument("--date", help="Session date YYYY-MM-DD (default: previous configured weekday)")
     p.add_argument("--conversation", action="append", help="Use this Bee conversation ID instead of auto-selection; repeatable")
     p.add_argument("--list", action="store_true", help="List the day's conversations and exit (nothing is sent)")
@@ -454,7 +463,7 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="Overwrite an existing recap file for that date")
     p.add_argument("--to", help="Override the email recipient(s)")
     p.add_argument("--config", help="Path to yml config")
-    p.add_argument("--logfile", help="Log file path")
+    p.add_argument("--logfolder", default=None, help="Folder for logs; file is <script>_YYMMDD.log (default: /usr/local/logs)")
     p.add_argument("--verbose", action="store_true", help="Enable verbose output")
     p.add_argument("--debug", action="store_true", help="Enable debug output")
     args = p.parse_args()
@@ -469,7 +478,7 @@ def main() -> None:
     lc = cfg.get("logging") or {}
     VERBOSE = args.verbose or bool(lc.get("verbose", False))
     DEBUG = args.debug or bool(lc.get("debug", False))
-    LOGFILE = args.logfile or lc.get("logfile") or str(Path.home() / "logs" / f"{SCRIPT_NAME}.log")
+    LOGFOLDER = args.logfolder or lc.get("logfolder") or DEFAULT_LOGFOLDER
     logit(f"Starting {SCRIPT_NAME}", clearlog=bool(lc.get("clearlog", False)))
 
     bcfg, scfg, rcfg, ocfg, ecfg = cfg["bee"], cfg["session"], cfg["recap"], cfg["output"], dict(cfg["email"])
@@ -486,8 +495,12 @@ def main() -> None:
         if VERBOSE or DEBUG:
             logit(f"Finalized parameters: config={cfg_path} date={day} conversation={args.conversation} "
                   f"list={args.list} sync={args.sync} no_llm={args.no_llm} dry_run={args.dry_run} "
-                  f"no_email={args.no_email} to={ecfg.get('to')} output_dir={ocfg.get('dir')} logfile={LOGFILE}")
+                  f"no_email={args.no_email} to={ecfg.get('to')} output_dir={ocfg.get('dir')} logfolder={LOGFOLDER}")
 
+        existing = Path(str(ocfg.get("dir") or "~/Documents/dnd_recaps")).expanduser() / f"{day.strftime('%Y%m%d')}.md"
+        if existing.exists() and not (args.force or args.list or args.dry_run or ocfg.get("overwrite", False)):
+            logit(f"Recap for {day} already saved ({existing}); nothing to do")
+            exit_script(0)
         if args.sync:
             run_sync(bcfg)
         kb = Path(bcfg["knowledgebase_dir"]).expanduser()

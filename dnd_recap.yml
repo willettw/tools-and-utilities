@@ -8,11 +8,11 @@
 bee:
   binary: /home/wwillett/.npm-global/bin/bee           # only used with --sync
   knowledgebase_dir: /home/wwillett/beeknowledgebase   # populated by sync_bee_ai.py (conversations/YYYY-MM-DD/<id>.md)
-  sync_recent_days: 8                                  # --sync pulls this many recent days (covers last week)
+  sync_recent_days: 3                                  # --sync pulls this many recent days (covers the last game night)
   sync_timeout_seconds: 600
 
 session:
-  weekday: thursday          # default date = the most recent such day BEFORE today
+  weekday: thursday          # default date = the most recent such day BEFORE today (cron runs Fri, retries Sat)
   evening_start: "17:00"     # a conversation must overlap this local-time window...
   evening_end: "23:59"
   min_keyword_hits: 3        # ...and mention the keywords below at least this many times in total
@@ -36,7 +36,7 @@ output:
   overwrite: false           # false = never replace an existing note (it may have been edited); --force overrides
 
 email:
-  enabled: false
+  enabled: true
   smtp_host: smtp.gmail.com
   smtp_port: 587
   starttls: true
@@ -50,4 +50,4 @@ logging:
   verbose: false
   debug: false
   clearlog: false
-  logfile: null   # null = ~/logs/dnd_recap.log
+  logfolder: "/usr/local/logs"   # log is written to <logfolder>/<scriptname>_YYMMDD.log
