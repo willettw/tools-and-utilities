@@ -85,6 +85,7 @@ brief:
   to: null                     # null = email.to
   subject: "Brief: {name} - {date} {time}"
   state_file: ~/.config/meeting_notes/briefs_sent.json   # each brief is sent once; --force resends
+  save: true                   # also save <YYYYMMDD>_Brief.md in the meeting's output_dir
 
 archive:
   keep_recent: 5              # newest notes kept in each meeting folder; older ones go to <output_dir>/<YYYY>/

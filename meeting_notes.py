@@ -66,7 +66,7 @@ REQUIREMENTS:
     - Reachable SMTP relay (email block in the yml), for briefs and meetings that send email
     - Claude Code CLI (briefs with summarizer: claude); credvault + Todoist token (briefs with todoist_projects)
 
-VERSION: 1.3.0
+VERSION: 1.4.0
 REVISION HISTORY:
     1.0.0 - Initial implementation (2026-10-22)
     1.1.0 - Multiple meetings, per-meeting output_dir, notes saved as markdown, email only on request (2026-10-22)
@@ -77,6 +77,8 @@ REVISION HISTORY:
             --logfolder, log is <logfolder>/<script>_YYMMDD.log (default /usr/local/logs) (2026-11-19)
     1.3.0 - --brief: email a pre-meeting brief (recap, open action items, follow-ups, related
             Todoist tasks) brief.minutes_before each meeting (2026-11-19)
+    1.4.0 - Briefs are also saved as <YYYYMMDD>_Brief.md in the meeting's output_dir (brief.save);
+            brief files are never read as notes and are archived separately from the notes (2026-11-25)
 """
 
 import argparse
@@ -476,6 +478,14 @@ def latest_finished_day(m: Dict[str, Any], now: Optional[datetime] = None) -> da
 # --------------------------------------------------------------------------
 # Archiving
 # --------------------------------------------------------------------------
+BRIEF_SUFFIX = "_Brief"
+
+
+def is_brief(path: Path) -> bool:
+    """Pre-meeting brief files (<YYYYMMDD>_Brief.md) live beside the notes but aren't notes."""
+    return path.stem.endswith(BRIEF_SUFFIX)
+
+
 def note_date(path: Path) -> date:
     """Best guess at a note's meeting date: file name, then heading, then year folder, then mtime."""
     name = path.stem
@@ -519,9 +529,12 @@ def archive_notes(folder: Path, keep: int = 5, exclude: Optional[List[str]] = No
     notes = [p for p in folder.glob("*.md")]
     notes += [p for d in folder.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}", d.name) for p in d.glob("*.md")]
     notes = [p for p in notes if not any(fnmatch.fnmatch(p.name, pat) for pat in exclude)]
-    ranked = sorted(notes, key=lambda p: (note_date(p), p.name), reverse=True)
+    # Notes and briefs each keep their own newest `keep`, so briefs don't push notes out.
+    ranked = [(i, p) for group in (False, True)
+              for i, p in enumerate(sorted((p for p in notes if is_brief(p) == group),
+                                           key=lambda p: (note_date(p), p.name), reverse=True))]
     moved = 0
-    for i, p in enumerate(ranked):
+    for i, p in ranked:
         dest_dir = folder if i < keep else folder / str(note_date(p).year)
         if p.parent == dest_dir:
             continue
@@ -598,7 +611,7 @@ def meeting_notes_before(mcfg: Dict[str, Any], day: date, count: int, exclude: L
         return []
     files = list(folder.glob("*.md")) + [p for d in folder.iterdir()
                                           if d.is_dir() and re.fullmatch(r"\d{4}", d.name) for p in d.glob("*.md")]
-    files = [p for p in files if not any(fnmatch.fnmatch(p.name, pat) for pat in exclude)]
+    files = [p for p in files if not is_brief(p) and not any(fnmatch.fnmatch(p.name, pat) for pat in exclude)]
     dated = sorted(((note_date(p), p) for p in files if note_date(p) < day), reverse=True)[:count]
     out = []
     for d, p in dated:
@@ -701,6 +714,7 @@ def build_brief(mcfg: Dict[str, Any], day: date, cfg: Dict[str, Any]) -> Dict[st
         items = []
         for n in notes:
             for a in n["actions"]:
+                a = a.replace("**", "").strip()  # notes bold the owner ("**Weston:** ...")
                 owner = a.split(":", 1)[0] if ":" in a[:40] else ""
                 items.append({"item": a.split(":", 1)[1].strip() if owner else a, "owner": owner,
                               "from": n["date"].isoformat()})
@@ -759,6 +773,40 @@ def render_brief_html(b: Dict[str, Any]) -> str:
     return "".join(parts) + "</body></html>"
 
 
+def render_brief_markdown(b: Dict[str, Any]) -> str:
+    """Obsidian copy of the brief, in the same style as the saved notes."""
+    me = str(b["my_name"]).lower()
+    last = b["notes"][0]["date"] if b["notes"] else None
+    L = [f"# {b['name']} - Brief for {b['day'].strftime('%A, %B %-d, %Y')}", "",
+         f"**Time:** {fmt_time(b['start'])} - {fmt_time(b['end'])}  ",
+         f"**Built:** {datetime.now().strftime('%Y-%m-%d %-I:%M %p')} "
+         f"({'Claude' if b['summarized'] else 'from the notes'})", "",
+         f"## Last time{' (' + fmt_day(last) + ')' if last else ''}", "", b["recap"] or "No previous notes found.", "",
+         "## Open action items", ""]
+    for i in b["open_items"]:
+        owner = str(i.get("owner", ""))
+        tag = (f" **[{owner}]**" if me and me in owner.lower() else f" [{owner}]") if owner else ""
+        L.append(f"- {i['item']}{tag}" + (f" ({i['from']})" if i.get("from") else ""))
+    if not b["open_items"]:
+        L.append("_None recorded_")
+    if b["follow_ups"]:
+        L += ["", "## Worth raising", ""] + [f"- {x}" for x in b["follow_ups"]]
+    if b["related_tasks"]:
+        L += ["", "## Your related Todoist tasks", ""] + [f"- {x}" for x in b["related_tasks"]]
+    if b["notes"]:
+        L += ["", "Based on notes from: " + ", ".join(f"[[{n['path'].stem}]]" for n in b["notes"])]
+    return "\n".join(L) + "\n"
+
+
+def save_brief(mcfg: Dict[str, Any], day: date, text: str) -> Path:
+    """Write <YYYYMMDD>_Brief.md to the meeting's output_dir (overwrites: --force rebuilds it)."""
+    folder = Path(str(mcfg["output_dir"])).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{day.strftime('%Y%m%d')}{BRIEF_SUFFIX}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 def next_occurrence(m: Dict[str, Any], today: Optional[date] = None) -> date:
     today = today or date.today()
     day = today + timedelta(days=(WEEKDAYS.index(str(m["weekday"]).lower()) - today.weekday()) % 7)
@@ -801,6 +849,12 @@ def run_briefs(cfg: Dict[str, Any], selected: List[Dict[str, Any]], args: argpar
         if args.dry_run:
             print(render_brief_text(b))
             continue
+        if bcfg.get("save", True):
+            try:
+                logit(f"[{m['name']}] Saved brief to {save_brief(m, day, render_brief_markdown(b))}")
+            except OSError as ex:
+                logit(f"[{m['name']}] brief not saved: {ex}", "ERROR")
+                code = 2
         mail = dict(ecfg)
         mail["to"] = args.to or bcfg.get("to") or m.get("to") or ecfg.get("to")
         subject = str(bcfg.get("subject") or "Brief: {name} - {date} {time}")
