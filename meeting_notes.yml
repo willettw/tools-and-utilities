@@ -35,6 +35,14 @@ meeting:
     my_name: Weston
     ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
 
+  - name: IFH Cogito Cloud Project Tracking
+    weekday: wednesday
+    start: "14:00"
+    end: "15:00"
+    output_dir: "/home/wwillett/knowledgebase/Work/Meeting Notes/IFH Cogito Cloud Project Tracking"
+    send_email: false
+    my_name: Weston
+    ignore_speakers: [Unknown, Colleague, Team, Everyone, Everybody, Others]
   - name: Weekly Sr IT
     # Weekly Senior IT (10:00) runs straight into PR Core Systems (10:30) with the same people:
     # treated as one meeting, 10:00-11:30, one set of notes.
